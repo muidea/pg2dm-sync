@@ -1,0 +1,82 @@
+server:
+  admin_addr: "127.0.0.1:9090"
+  admin_token: "${PG2DM_ADMIN_TOKEN}"
+  log_level: "info"
+  debug_log_row_values: false
+
+source_pg:
+  host: "10.0.1.10"
+  port: 5432
+  user: "repl_sync"
+  password: "${PG_SYNC_PASSWORD}"
+  ssl_mode: "require"
+  discovery_interval: "60s"
+  include_databases: []                # 为空表示全实例（排除黑名单）
+  exclude_databases: ["postgres", "test_.*"]
+  publication_mode: "for_all_tables"   # for_all_tables | explicit_tables
+  publication_name: "pg2dm_pub"
+  slot_prefix: "pg2dm_slot_"
+  heartbeat_interval: "60s"
+  heartbeat_table: "_pg2dm_heartbeat"
+  signal_table: "_pg2dm_signal"
+  auto_set_replica_identity: false
+
+target_dm:
+  host: "10.20.1.50"
+  port: 5236
+  user: "ARCHIVE_USER"
+  password: "${DM_ARCHIVE_PASSWORD}"
+  ssl_mode: "disable"                  # disable | require
+  connect_timeout: "10s"
+  read_timeout: "60s"
+  lob_mode: 1                          # 1=分批缓存大对象，防 >16KB CLOB/BLOB 截断
+  max_open_conns: 32
+  max_idle_conns: 8
+  schema_mapping_mode: "db_only"       # db_only | db_and_schema
+  identifier_case: "preserve"          # preserve | upper
+  strict_not_null: false
+  stmt_cache_size: 256                 # 按 (table_oid, schema_ver, op, col_bitset) 缓存上限
+
+sync:
+  batch_size: 500
+  batch_flush_interval: "300ms"
+  preserve_tx_order: false             # 目标库无外键时设为 false 以启用同主键归并
+  large_tx_spill_threshold: 50000      # 单事务事件行数溢写阈值
+  large_tx_spill_bytes: 67108864       # 单事务内存解码字节溢写阈值（64MB）
+  window_timeout: "30s"                # 单个水印窗口最大等待时长
+  on_apply_error: "pause_db"           # pause_db | dlq
+
+backfill:
+  mode: "auto"                         # auto | export_snapshot | incremental_watermark
+  auto_watermark_db_gb: 50             # 单库超过 50GB 自动启用增量水印分段回填
+  auto_watermark_table_rows: 10000000  # 单表超过 1000 万行自动启用增量水印分段回填
+  chunk_size: 10000                    # 主键/非空唯一键 Keyset 每块行数
+  write_batch_size: 3000               # 存量灌入达梦每事务提交行数
+  max_concurrent_tables: 3             # 全局并发回填表数
+  max_mb_per_sec: 30                   # 静态带宽令牌桶上限（MB/s）
+  max_rows_per_sec: 30000              # 静态行速率令牌桶上限（rows/s）
+  defer_secondary_indexes: true        # 先导数据、单表完成后再低峰在线建兼容二级索引
+  windows_timezone: "Asia/Shanghai"
+  windows: ["00:00-06:00"]             # 留空则全天候按限速回填；配置后仅在窗口内全速回填
+  off_window_mb_per_sec: 5             # 窗口外低速档（设 0 表示业务高峰暂停回填）
+  load_guard:
+    enabled: true
+    sample_interval: "5s"
+    max_pg_active_conns: 40            # 源库活跃业务查询超阈值时自动退避降速
+    max_slot_lag_mb: 5120              # 复制槽滞后超 5GB 时自动退避或挂起回填
+    max_sleep_interval: "3s"
+
+storage:
+  data_dir: "/var/lib/pg2dm-sync/pebble"
+  max_local_queue_mb: 10240
+  pebble_cache_mb: 64
+  pebble_memtable_mb: 32
+  compact_delete_threshold_mb: 256     # 累计 DeleteRange 达到阈值自动局部 Compact
+
+reconcile:
+  enabled: true
+  cron: "0 3 * * *"
+  concurrency: 2
+  freeze_window: "10m"
+  table_time_columns:
+    "orders.public.t_order": "updated_at"

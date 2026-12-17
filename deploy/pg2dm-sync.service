@@ -1,0 +1,18 @@
+[Unit]
+Description=pg2dm-sync PostgreSQL to Dameng DM8 Replication Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pg2dm
+Group=pg2dm
+EnvironmentFile=-/etc/pg2dm-sync/env
+ExecStart=/usr/local/bin/syncd -config /etc/pg2dm-sync/config.yaml
+Restart=always
+RestartSec=5s
+TimeoutStopSec=25s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
