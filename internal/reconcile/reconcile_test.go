@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"gitee.com/chunanyong/dm"
+
 	"github.com/muidea/pg2dm-sync/internal/config"
 	"github.com/muidea/pg2dm-sync/internal/model"
 )
@@ -113,5 +115,42 @@ func TestReconcilerLagGateAndConvergingRecheck(t *testing.T) {
 	}
 	if res["db_bad"] != 1 {
 		t.Fatalf("expected persistent mismatch count=1, got %d", res["db_bad"])
+	}
+}
+
+func TestRowsDigestWithGeneratedColsBytesAndDMLOBs(t *testing.T) {
+	meta := &model.TableMeta{
+		Schema: "public", Table: "docs",
+		Cols: []model.ColumnMeta{
+			{Name: "id", PGType: "int8"},
+			{Name: "gen_col", PGType: "text", IsGenerated: true},
+			{Name: "amount", PGType: "numeric"},
+			{Name: "doc", PGType: "text"},
+			{Name: "raw", PGType: "bytea"},
+			{Name: "uid", PGType: "uuid"},
+		},
+	}
+
+	pgRows := [][]any{
+		{
+			"10",
+			"42.50",
+			"hello-lob",
+			[]byte{0xde, 0xad, 0xbe, 0xef},
+			"550e8400-e29b-41d4-a716-446655440000",
+		},
+	}
+	dmRows := [][]any{
+		{
+			int64(10),
+			[]byte("42.5"),
+			dm.NewClob("hello-lob"),
+			dm.NewBlob([]byte{0xde, 0xad, 0xbe, 0xef}),
+			[16]byte{0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00},
+		},
+	}
+
+	if dPG, dDM := RowsDigest(pgRows, meta, 0), RowsDigest(dmRows, meta, 0); dPG != dDM {
+		t.Fatalf("generated col / LOB / bytes / uuid digest mismatch: pg=%s dm=%s", dPG, dDM)
 	}
 }

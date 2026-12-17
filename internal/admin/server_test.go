@@ -15,7 +15,9 @@ import (
 type fakeCtrl struct {
 	pausedDB     string
 	replayed     int
+	replayedKeys []string
 	deleted      int
+	deletedKeys  []string
 	resynced     string
 	resyncedTbl  string
 	throttledReq ThrottleRequest
@@ -43,12 +45,14 @@ func (f *fakeCtrl) ResyncTable(_ context.Context, db, table string) error {
 func (f *fakeCtrl) ListDLQ(_ string, _, _ int) ([]model.DLQEntry, int, error) {
 	return []model.DLQEntry{{Key: "k1", Error: "err"}}, 1, nil
 }
-func (f *fakeCtrl) ReplayDLQ(_ context.Context, _ string, _ []string) (int, error) {
+func (f *fakeCtrl) ReplayDLQ(_ context.Context, _ string, keys []string) (int, error) {
 	f.replayed++
+	f.replayedKeys = append([]string(nil), keys...)
 	return 1, nil
 }
-func (f *fakeCtrl) DeleteDLQ(_ string, _ []string) (int, error) {
+func (f *fakeCtrl) DeleteDLQ(_ string, keys []string) (int, error) {
 	f.deleted++
+	f.deletedKeys = append([]string(nil), keys...)
 	return 1, nil
 }
 
@@ -120,5 +124,24 @@ func TestAdminAuthMetricsAndEndpoints(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &delResp)
 	if rec.Code != http.StatusOK || delResp["deleted"] != 1 {
 		t.Fatalf("expected 200 on dlq delete, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Chunked transfer encoding (ContentLength = -1) MUST parse keys instead of deleting all DLQ!
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/databases/orders/dlq", bytes.NewBufferString(`{"keys":["k1"]}`))
+	req.ContentLength = -1
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || len(ctrl.deletedKeys) != 1 || ctrl.deletedKeys[0] != "k1" {
+		t.Fatalf("chunked DELETE /dlq dropped keys filter! code=%d keys=%v", rec.Code, ctrl.deletedKeys)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/databases/orders/dlq/replay", bytes.NewBufferString(`{"keys":["k2"]}`))
+	req.ContentLength = -1
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || len(ctrl.replayedKeys) != 1 || ctrl.replayedKeys[0] != "k2" {
+		t.Fatalf("chunked POST /dlq/replay dropped keys filter! code=%d keys=%v", rec.Code, ctrl.replayedKeys)
 	}
 }

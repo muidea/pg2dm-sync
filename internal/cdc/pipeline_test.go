@@ -277,3 +277,156 @@ func TestHeartbeatRespectsStateAndBackpressure(t *testing.T) {
 		t.Fatalf("heartbeat must pause during Pebble backpressure")
 	}
 }
+
+func TestMultiTableConcurrentWindowsAndSafeAbort(t *testing.T) {
+	st := openCDCTestStore(t)
+	cfg := config.DefaultConfig()
+	cfg.Server.AdminToken = "tok"
+	cfg.SourcePG.Host = "127.0.0.1"
+	cfg.SourcePG.User = "repl"
+	cfg.TargetDM.Host = "127.0.0.1"
+	cfg.TargetDM.User = "ARCH"
+	cfg.Sync.WindowTimeout = config.Duration{Duration: 200 * time.Millisecond}
+
+	var notifs []WindowNotification
+	m1 := &model.TableMeta{
+		TableOID: 1, SchemaVer: 1, Schema: "public", Table: "t1", DMSchema: "db", DMTable: "t1",
+		PKs: []string{"id"}, Cols: []model.ColumnMeta{{Name: "id", PGOID: 20, PGType: "int8", DMType: "BIGINT", IsPK: true}},
+	}
+	m2 := &model.TableMeta{
+		TableOID: 2, SchemaVer: 1, Schema: "public", Table: "t2", DMSchema: "db", DMTable: "t2",
+		PKs: []string{"id"}, Cols: []model.ColumnMeta{{Name: "id", PGOID: 20, PGType: "int8", DMType: "BIGINT", IsPK: true}},
+	}
+	_ = st.SaveTableMeta("db", m1)
+	_ = st.SaveTableMeta("db", m2)
+
+	now := time.Unix(1000, 0)
+	asm := NewTxAssembler("db", cfg, ddl.DefaultDMParams(), st, nil,
+		func(n WindowNotification) { notifs = append(notifs, n) }, nil)
+	asm.nowFn = func() time.Time { return now }
+
+	rel1 := &pglogrepl.RelationMessage{RelationID: 1, Namespace: "public", RelationName: "t1", Columns: []*pglogrepl.RelationMessageColumn{{Name: "id", DataType: 20}}}
+	rel2 := &pglogrepl.RelationMessage{RelationID: 2, Namespace: "public", RelationName: "t2", Columns: []*pglogrepl.RelationMessageColumn{{Name: "id", DataType: 20}}}
+	relSig := &pglogrepl.RelationMessage{RelationID: 99, Namespace: "public", RelationName: "_pg2dm_signal", Columns: []*pglogrepl.RelationMessageColumn{{Name: "id", DataType: 25}, {Name: "type", DataType: 25}, {Name: "data", DataType: 25}}}
+	_ = asm.handleRelation(context.Background(), 0x10, rel1)
+	_ = asm.handleRelation(context.Background(), 0x10, rel2)
+	_ = asm.handleRelation(context.Background(), 0x10, relSig)
+
+	emitSig := func(xid uint32, lsn uint64, typ, tbl string, cid uint64) {
+		b, _ := json.Marshal(SignalAction{Type: typ, Table: tbl, ChunkID: cid})
+		asm.mu.Lock()
+		asm.currentXID = xid
+		asm.mu.Unlock()
+		_ = asm.handleInsert(lsn, &pglogrepl.InsertMessage{
+			RelationID: 99,
+			Tuple: &pglogrepl.TupleData{Columns: []*pglogrepl.TupleDataColumn{
+				{DataType: 't', Data: []byte(tbl)}, {DataType: 't', Data: []byte(typ)}, {DataType: 't', Data: b},
+			}},
+		})
+		if err := asm.handleCommit(xid, lsn, lsn+0x10, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Open TWO concurrent table windows t1 (chunk 1) and t2 (chunk 2).
+	emitSig(1, 0x100, "OPEN_WINDOW", "public.t1", 1)
+	emitSig(2, 0x120, "OPEN_WINDOW", "public.t2", 2)
+
+	// One mixed tx modifies t1 and t2 at LSN 0x140.
+	asm.mu.Lock()
+	asm.currentXID = 3
+	asm.mu.Unlock()
+	_ = asm.handleInsert(0x140, &pglogrepl.InsertMessage{RelationID: 1, Tuple: &pglogrepl.TupleData{Columns: []*pglogrepl.TupleDataColumn{{DataType: 't', Data: []byte("10")}}}})
+	_ = asm.handleInsert(0x140, &pglogrepl.InsertMessage{RelationID: 2, Tuple: &pglogrepl.TupleData{Columns: []*pglogrepl.TupleDataColumn{{DataType: 't', Data: []byte("20")}}}})
+	_ = asm.handleCommit(3, 0x140, 0x150, now)
+
+	// Both t1 & t2 splice independently!
+	emitSig(4, 0x200, "CLOSE_WINDOW", "public.t1", 1)
+	// t2 is STILL open -> ConfirmedLSN must remain 0!
+	if got := asm.SafeFlushLSN(0x999); got != 0 {
+		t.Fatalf("expected ConfirmedLSN held while t2 window remains open, got %x", got)
+	}
+	emitSig(5, 0x300, "CLOSE_WINDOW", "public.t2", 2)
+
+	recs, err := st.ReadQueueBatch("db", 0x310, 20)
+	if err != nil || len(recs) != 4 {
+		t.Fatalf("expected 4 records (2 barriers + 2 rows), got len=%d err=%v", len(recs), err)
+	}
+	if len(notifs) != 2 || !notifs[0].Spliced || !notifs[1].Spliced {
+		t.Fatalf("expected both windows to splice, got %+v", notifs)
+	}
+
+	// Test TRUNCATE aborting window while preserving other_table event at same CommitLSN (no overwrite!)
+	emitSig(6, 0x400, "OPEN_WINDOW", "public.t1", 3)
+	// Mixed tx at 0x420: updates t1 (held in win) + t2 (written immediately at seq=1)
+	asm.mu.Lock()
+	asm.currentXID = 7
+	asm.mu.Unlock()
+	_ = asm.handleInsert(0x420, &pglogrepl.InsertMessage{RelationID: 1, Tuple: &pglogrepl.TupleData{Columns: []*pglogrepl.TupleDataColumn{{DataType: 't', Data: []byte("11")}}}})
+	_ = asm.handleInsert(0x420, &pglogrepl.InsertMessage{RelationID: 2, Tuple: &pglogrepl.TupleData{Columns: []*pglogrepl.TupleDataColumn{{DataType: 't', Data: []byte("21")}}}})
+	_ = asm.handleCommit(7, 0x420, 0x430, now)
+
+	// TRUNCATE t1 at 0x450 aborts window 3 and must keep BOTH 0x420 events (t2 and t1) AND 0x450 TRUNCATE!
+	asm.mu.Lock()
+	asm.currentXID = 8
+	asm.mu.Unlock()
+	_ = asm.handleTruncate(0x450, &pglogrepl.TruncateMessage{RelationIDs: []uint32{1}})
+	_ = asm.handleCommit(8, 0x450, 0x460, now)
+
+	all2, err := st.ReadQueueBatch("db", 0x460, 50)
+	if err != nil || len(all2) != 7 {
+		t.Fatalf("expected all 7 events preserved without same-LSN overwrite, got %d err=%v", len(all2), err)
+	}
+
+	// Test StreamAbortMessageV2 preserves concurrent XID, only wipes aborted XID, and uncommitted OPEN_WINDOW doesn't hijack.
+	uncomBytes, _ := json.Marshal(SignalAction{Type: "OPEN_WINDOW", Table: "public.t1", ChunkID: 4})
+	_ = asm.ProcessWALData(context.Background(), 0x500, encodeBeginMsg(10))
+	_ = asm.handleInsert(0x500, &pglogrepl.InsertMessage{RelationID: 99, Tuple: &pglogrepl.TupleData{Columns: []*pglogrepl.TupleDataColumn{
+		{DataType: 't', Data: []byte("public.t1")}, {DataType: 't', Data: []byte("OPEN_WINDOW")}, {DataType: 't', Data: uncomBytes},
+	}}})
+	// Abort xid 10 cleanly; window MUST NOT remain open.
+	_ = asm.ProcessWALData(context.Background(), 0x510, encodeStreamAbortMsg(10))
+	asm.mu.Lock()
+	winCount := len(asm.wins)
+	asm.mu.Unlock()
+	if winCount != 0 {
+		t.Fatalf("uncommitted/aborted OPEN_WINDOW hijacked assembler: %d windows", winCount)
+	}
+
+	// Test SafeFlushLSN sweeps expired idle window.
+	emitSig(11, 0x600, "OPEN_WINDOW", "public.t1", 5)
+	now = now.Add(5 * time.Second)
+	if got := asm.SafeFlushLSN(0x700); got != 0x700 {
+		t.Fatalf("expected SafeFlushLSN to expire timed-out window and advance to 0x700, got %x", got)
+	}
+
+	// Test DecodeTupleCols decodes bytea by OID 17 when meta is nil.
+	relRaw := &pglogrepl.RelationMessage{
+		RelationID: 88, Namespace: "public", RelationName: "bin_tbl",
+		Columns: []*pglogrepl.RelationMessageColumn{{Name: "b", DataType: 17}},
+	}
+	dec, err := DecodeTupleCols(relRaw, nil, &pglogrepl.TupleData{Columns: []*pglogrepl.TupleDataColumn{{DataType: 't', Data: []byte(`\xcafe`)}}})
+	if err != nil || !dec[0].Binary || len(dec[0].Data) != 2 || dec[0].Data[0] != 0xca {
+		t.Fatalf("expected OID-17 bytea decode with nil meta, got %+v err=%v", dec, err)
+	}
+}
+
+func encodeBeginMsg(xid uint32) []byte {
+	b := make([]byte, 21)
+	b[0] = 'B'
+	b[17] = byte(xid >> 24)
+	b[18] = byte(xid >> 16)
+	b[19] = byte(xid >> 8)
+	b[20] = byte(xid)
+	return b
+}
+
+func encodeStreamAbortMsg(xid uint32) []byte {
+	b := make([]byte, 9)
+	b[0] = 'A'
+	b[1] = byte(xid >> 24)
+	b[2] = byte(xid >> 16)
+	b[3] = byte(xid >> 8)
+	b[4] = byte(xid)
+	return b
+}

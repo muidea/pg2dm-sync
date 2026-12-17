@@ -99,6 +99,7 @@ type StreamRunner struct {
 	bp            *BackpressureController
 	logger        *slog.Logger
 	onSlotInvalid func(error)
+	onConnected   func()
 }
 
 // NewStreamRunner builds a pglogrepl streaming loop for one database.
@@ -123,6 +124,11 @@ func NewStreamRunner(
 		logger:        logger,
 		onSlotInvalid: onSlotInvalid,
 	}
+}
+
+// SetOnConnected registers a callback invoked after StartReplication succeeds.
+func (r *StreamRunner) SetOnConnected(fn func()) {
+	r.onConnected = fn
 }
 
 // Run streams logical replication changes until ctx is cancelled or the slot is invalidated.
@@ -164,6 +170,9 @@ func (r *StreamRunner) Run(ctx context.Context) error {
 		}
 		return fmt.Errorf("start replication on %s (%s): %w", r.dbName, r.slotName, err)
 	}
+	if r.onConnected != nil {
+		r.onConnected()
+	}
 	if r.logger != nil {
 		r.logger.Debug("logical replication started", "db", r.dbName, "slot", r.slotName, "start_lsn", startLSN.String())
 	}
@@ -174,6 +183,17 @@ func (r *StreamRunner) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if r.bp != nil && r.bp.ShouldPausePull() {
+			// Still send periodic StandbyStatusUpdate keepalives so PG wal_sender_timeout does not drop the connection.
+			if time.Now().After(nextAckDeadline) {
+				safeLSN := r.assembler.SafeFlushLSN(0)
+				if err := pglogrepl.SendStandbyStatusUpdate(ctx, conn, pglogrepl.StandbyStatusUpdate{
+					WALWritePosition: pglogrepl.LSN(safeLSN),
+					WALFlushPosition: pglogrepl.LSN(safeLSN),
+				}); err != nil {
+					return err
+				}
+				nextAckDeadline = time.Now().Add(10 * time.Second)
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

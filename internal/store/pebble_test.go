@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/muidea/pg2dm-sync/internal/config"
@@ -260,5 +261,163 @@ func TestStoreVersionedMetaCompactionAndDLQ(t *testing.T) {
 	_, total, _ = st.ListDLQ("db1", 0, 10)
 	if total != 0 {
 		t.Fatalf("expected 0 DLQ entries after delete, got %d", total)
+	}
+}
+
+func TestStoreConcurrencyAtomicityAndNewHelpers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.StorageConfig{
+		DataDir:                  dir,
+		MaxLocalQueueMB:          1024,
+		PebbleCacheMB:            8,
+		PebbleMemTableMB:         4,
+		CompactDeleteThresholdMB: 64,
+	}
+	st, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.SaveDBState(&model.DBState{
+		DB:           "orders",
+		Status:       model.StatePaused,
+		SlotName:     "slot_orders",
+		ConfirmedLSN: 100,
+		AppliedLSN:   50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Concurrent UpdateDBState + AppendTxEvents + AckQueueRange must never regress LSNs or clobber Status.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for lsn := uint64(101); lsn <= 150; lsn++ {
+			ev := &model.QueueEvent{Op: model.OpInsert, DB: "orders", Table: "t", CommitLSN: lsn}
+			if err := st.AppendTxEvents("orders", lsn, lsn, []*model.QueueEvent{ev}); err != nil {
+				t.Errorf("AppendTxEvents(%d): %v", lsn, err)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for lsn := uint64(51); lsn <= 100; lsn++ {
+			if err := st.AckQueueRange("orders", nil, nil, lsn, 0, nil); err != nil {
+				t.Errorf("AckQueueRange(%d): %v", lsn, err)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			if _, err := st.UpdateDBState("orders", func(s *model.DBState) {
+				s.Status = model.StatePaused
+				s.LastError = fmt.Sprintf("err-%d", i)
+			}); err != nil {
+				t.Errorf("UpdateDBState(%d): %v", i, err)
+			}
+		}
+	}()
+	wg.Wait()
+
+	finalSt, err := st.GetDBState("orders")
+	if err != nil || finalSt.ConfirmedLSN != 150 || finalSt.AppliedLSN != 100 || finalSt.Status != model.StatePaused {
+		t.Fatalf("lost-update race detected: %+v err=%v", finalSt, err)
+	}
+
+	// 2. AppendTxEvents at same CommitLSN must NOT overwrite existing records.
+	if err := st.AppendTxEvents("orders", 0x900, 0, []*model.QueueEvent{{Op: model.OpInsert, DB: "orders", Table: "t1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendTxEvents("orders", 0x900, 0x900, []*model.QueueEvent{{Op: model.OpUpdate, DB: "orders", Table: "t2"}}); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := st.ReadQueueBatch("orders", 0x900, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenTables := map[string]bool{}
+	for _, r := range recs {
+		if r.CommitLSN == 0x900 {
+			seenTables[r.Event.Table] = true
+		}
+	}
+	if !seenTables["t1"] || !seenTables["t2"] {
+		t.Fatalf("same-LSN AppendTxEvents overwrote earlier records: seen=%+v", seenTables)
+	}
+
+	// 3. DeleteTxTmp must only remove target XID, leaving sibling XID untouched.
+	_ = st.AppendTxTmpBatch("orders", 11, 1, []*model.QueueEvent{{Op: model.OpInsert, DB: "orders", XID: 11}})
+	_ = st.AppendTxTmpBatch("orders", 22, 1, []*model.QueueEvent{{Op: model.OpInsert, DB: "orders", XID: 22}})
+	if err := st.DeleteTxTmp("orders", 11); err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := st.PromoteTxTmpToQueue("orders", 11, 0x910, 0x910, 100); err != nil || moved != 0 {
+		t.Fatalf("xid 11 should have been wiped, got moved=%d err=%v", moved, err)
+	}
+	if moved, err := st.PromoteTxTmpToQueue("orders", 22, 0x920, 0x920, 100); err != nil || moved != 1 {
+		t.Fatalf("xid 22 must survive sibling abort, got moved=%d err=%v", moved, err)
+	}
+
+	// 4. NextChunkID persists monotonically across Close + Open + ResetDBData.
+	id1, err := st.NextChunkID("orders")
+	if err != nil || id1 != 1 {
+		t.Fatalf("expected chunk id 1, got %d err=%v", id1, err)
+	}
+	id2, _ := st.NextChunkID("orders")
+	if id2 != 2 {
+		t.Fatalf("expected chunk id 2, got %d", id2)
+	}
+	_ = st.Close()
+
+	st, err = Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	id3, _ := st.NextChunkID("orders")
+	if id3 != 3 {
+		t.Fatalf("expected persisted chunk id 3 after reopen, got %d", id3)
+	}
+
+	// 5. EnqueueReplayEvents works even when ConfirmedLSN==0 and repeated calls never overwrite.
+	_ = st.ResetDBData("replay_db", "slot_r")
+	if err := st.EnqueueReplayEvents("replay_db", []*model.QueueEvent{{Op: model.OpInsert, DB: "replay_db", Table: "r1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnqueueReplayEvents("replay_db", []*model.QueueEvent{{Op: model.OpUpdate, DB: "replay_db", Table: "r2"}}); err != nil {
+		t.Fatal(err)
+	}
+	rSt, _ := st.GetDBState("replay_db")
+	rBatch, _ := st.ReadQueueBatch("replay_db", rSt.ConfirmedLSN, 10)
+	if len(rBatch) != 2 || rBatch[0].Event.Table != "r1" || rBatch[1].Event.Table != "r2" {
+		t.Fatalf("EnqueueReplayEvents failed: len=%d", len(rBatch))
+	}
+
+	// 6. ListDBStates must ignore nested keys ending in "/state".
+	if err := st.db.Set([]byte("meta/orders/backfill/foo/state"), []byte(`{"db":"bogus"}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	list, err := st.ListDBStates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range list {
+		if s.DB == "bogus" {
+			t.Fatalf("ListDBStates incorrectly matched nested key ending in /state")
+		}
+	}
+
+	// ResetDBData clears queue while keeping monotonic NextChunkID.
+	if err := st.ResetDBData("orders", "slot_orders_new"); err != nil {
+		t.Fatal(err)
+	}
+	rst, _ := st.GetDBState("orders")
+	if rst.Status != model.StateNew || rst.ConfirmedLSN != 0 || rst.AppliedLSN != 0 || st.LogicalQueueBytes("orders") != 0 {
+		t.Fatalf("ResetDBData left stale state: %+v bytes=%d", rst, st.LogicalQueueBytes("orders"))
+	}
+	if id4, _ := st.NextChunkID("orders"); id4 != 4 {
+		t.Fatalf("expected chunk id to remain monotonic after ResetDBData, got %d", id4)
 	}
 }

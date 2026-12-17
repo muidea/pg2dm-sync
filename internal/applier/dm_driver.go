@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"net/url"
@@ -18,7 +19,7 @@ import (
 	"github.com/muidea/pg2dm-sync/internal/model"
 )
 
-// BuildDMDSN constructs the pure-Go Dameng DSN with LobMode=1 and timeouts (§3.5 / §6.1).
+// BuildDMDSN constructs the pure-Go Dameng DSN with LobMode=1, timeouts, and SSL cert options (§3.5 / §6.1).
 func BuildDMDSN(cfg config.TargetDMConfig) string {
 	u := url.UserPassword(cfg.User, cfg.Password)
 	q := url.Values{}
@@ -32,6 +33,15 @@ func BuildDMDSN(cfg config.TargetDMConfig) string {
 	}
 	if sec := int(cfg.ReadTimeout.Duration.Seconds()); sec > 0 {
 		q.Set("socketTimeout", strconv.Itoa(sec))
+	}
+	if strings.TrimSpace(cfg.SSLFilesPath) != "" {
+		q.Set("sslFilesPath", strings.TrimSpace(cfg.SSLFilesPath))
+	}
+	if strings.TrimSpace(cfg.SSLCertPath) != "" {
+		q.Set("sslCertPath", strings.TrimSpace(cfg.SSLCertPath))
+	}
+	if strings.TrimSpace(cfg.SSLKeyPath) != "" {
+		q.Set("sslKeyPath", strings.TrimSpace(cfg.SSLKeyPath))
 	}
 	return fmt.Sprintf("dm://%s@%s:%d?%s", u.String(), cfg.Host, cfg.Port, q.Encode())
 }
@@ -209,14 +219,46 @@ type TargetExecutor interface {
 	Close() error
 }
 
-// DMTargetExecutor implements TargetExecutor over gitee.com/chunanyong/dm with dedicated DML & DDL connections.
+type dmWorkerSlot struct {
+	mu   sync.Mutex
+	conn *sql.Conn
+	lru  *StmtLRU
+}
+
+func (s *dmWorkerSlot) reset() {
+	if s.lru != nil {
+		s.lru.CloseAll()
+		s.lru = nil
+	}
+	if s.conn != nil {
+		_ = s.conn.Close()
+		s.conn = nil
+	}
+}
+
+func (s *dmWorkerSlot) ensure(ctx context.Context, db *sql.DB, cap int) (*sql.Conn, *StmtLRU, error) {
+	if s.conn != nil && s.lru != nil {
+		return s.conn, s.lru, nil
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.conn = conn
+	s.lru = NewStmtLRU(cap)
+	return s.conn, s.lru, nil
+}
+
+// DMTargetExecutor implements TargetExecutor over gitee.com/chunanyong/dm with per-DB dedicated connections & DDL pool.
 type DMTargetExecutor struct {
-	db        *sql.DB
-	identCase string
-	mu        sync.Mutex
-	dmlConns  map[string]*sql.Conn
-	lruMap    map[string]*StmtLRU
-	cacheCap  int
+	db             *sql.DB
+	identCase      string
+	sslMode        string
+	hasSSLPaths    bool
+	mu             sync.Mutex
+	workerSlots    map[string]*dmWorkerSlot
+	cacheCap       int
+	writeBatchSize int
 }
 
 // OpenDM opens a connection pool to Dameng DM8 with LobMode=1.
@@ -228,45 +270,76 @@ func OpenDM(cfg config.TargetDMConfig) (*DMTargetExecutor, error) {
 	}
 	db.SetMaxOpenConns(cfg.MaxOpenConns)
 	db.SetMaxIdleConns(cfg.MaxIdleConns)
+	hasSSL := strings.TrimSpace(cfg.SSLFilesPath) != "" ||
+		(strings.TrimSpace(cfg.SSLCertPath) != "" && strings.TrimSpace(cfg.SSLKeyPath) != "")
 	return &DMTargetExecutor{
-		db:        db,
-		identCase: cfg.IdentifierCase,
-		dmlConns:  make(map[string]*sql.Conn),
-		lruMap:    make(map[string]*StmtLRU),
-		cacheCap:  cfg.StmtCacheSize,
+		db:             db,
+		identCase:      cfg.IdentifierCase,
+		sslMode:        cfg.SSLMode,
+		hasSSLPaths:    hasSSL,
+		workerSlots:    make(map[string]*dmWorkerSlot),
+		cacheCap:       cfg.StmtCacheSize,
+		writeBatchSize: 3000,
 	}, nil
+}
+
+// SetWriteBatchSize configures the per-transaction DM8 commit size for backfill chunks.
+func (e *DMTargetExecutor) SetWriteBatchSize(n int) {
+	if n > 0 {
+		e.writeBatchSize = n
+	}
+}
+
+// VerifySSLRequired verifies DM8 transport encryption when target_dm.ssl_mode="require" (§5.4).
+func (e *DMTargetExecutor) VerifySSLRequired(ctx context.Context) error {
+	if e.sslMode != "require" {
+		return nil
+	}
+	var enabled int
+	if err := e.db.QueryRowContext(ctx, `SELECT CAST(SF_GET_PARA_VALUE(2, 'ENABLE_ENCRYPT') AS INT) FROM DUAL`).Scan(&enabled); err != nil {
+		if e.hasSSLPaths {
+			return nil
+		}
+		return fmt.Errorf("target_dm.ssl_mode=require verification failed: %w", err)
+	}
+	if enabled <= 0 && !e.hasSSLPaths {
+		return fmt.Errorf("target_dm.ssl_mode=require refused plaintext connection (DM8 ENABLE_ENCRYPT=%d and no ssl_files_path/ssl_cert_path configured)", enabled)
+	}
+	return nil
 }
 
 // DB exposes *sql.DB for DM parameter probing and reconciliation queries.
 func (e *DMTargetExecutor) DB() *sql.DB { return e.db }
 
-func (e *DMTargetExecutor) getWorkerConn(ctx context.Context, workerKey string) (*sql.Conn, *StmtLRU, error) {
+func (e *DMTargetExecutor) getWorkerSlot(workerKey string) *dmWorkerSlot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if conn, ok := e.dmlConns[workerKey]; ok {
-		return conn, e.lruMap[workerKey], nil
+	slot, ok := e.workerSlots[workerKey]
+	if !ok {
+		slot = &dmWorkerSlot{}
+		e.workerSlots[workerKey] = slot
 	}
-	conn, err := e.db.Conn(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	lru := NewStmtLRU(e.cacheCap)
-	e.dmlConns[workerKey] = conn
-	e.lruMap[workerKey] = lru
-	return conn, lru, nil
+	return slot
+}
+
+func isConnBrokenError(err error) bool {
+	return errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) || IsDMTransientError(err)
 }
 
 // Close closes dedicated connections, statement caches, and the pool.
 func (e *DMTargetExecutor) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	for k, lru := range e.lruMap {
-		lru.CloseAll()
-		delete(e.lruMap, k)
+	slots := make([]*dmWorkerSlot, 0, len(e.workerSlots))
+	for k, sl := range e.workerSlots {
+		slots = append(slots, sl)
+		delete(e.workerSlots, k)
 	}
-	for k, conn := range e.dmlConns {
-		_ = conn.Close()
-		delete(e.dmlConns, k)
+	e.mu.Unlock()
+
+	for _, sl := range slots {
+		sl.mu.Lock()
+		sl.reset()
+		sl.mu.Unlock()
 	}
 	if e.db != nil {
 		return e.db.Close()
@@ -277,10 +350,19 @@ func (e *DMTargetExecutor) Close() error {
 // ExecDDL executes DDL on an independent non-DML connection and invalidates stale prepared statements (§3.5).
 func (e *DMTargetExecutor) ExecDDL(ctx context.Context, tableOID uint32, sqls []string) error {
 	e.mu.Lock()
-	for _, lru := range e.lruMap {
-		lru.InvalidateTable(tableOID)
+	slots := make([]*dmWorkerSlot, 0, len(e.workerSlots))
+	for _, sl := range e.workerSlots {
+		slots = append(slots, sl)
 	}
 	e.mu.Unlock()
+
+	for _, sl := range slots {
+		sl.mu.Lock()
+		if sl.lru != nil {
+			sl.lru.InvalidateTable(tableOID)
+		}
+		sl.mu.Unlock()
+	}
 
 	for _, q := range sqls {
 		if strings.TrimSpace(q) == "" {
@@ -327,17 +409,39 @@ func (e *DMTargetExecutor) EnsureIndexOnline(ctx context.Context, meta *model.Ta
 	return nil
 }
 
-// ApplyBackfillChunk inserts a chunk in a single transaction using 2D array binding ([][]any)
-// or multi-row INSERT, falling back to Insert-Only MERGE on partial PK conflict (§3.2 / §3.5).
+// ApplyBackfillChunk inserts a chunk in bounded write_batch_size transactions using 2D array binding ([][]any)
+// or prepared INSERT on an isolated pooled connection, falling back to Insert-Only MERGE on partial PK conflict (§3.2 / §3.5).
 func (e *DMTargetExecutor) ApplyBackfillChunk(ctx context.Context, meta *model.TableMeta, rows []*model.QueueEvent) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	keyCols := meta.BackfillKeyCols()
-	conn, lru, err := e.getWorkerConn(ctx, "backfill:"+meta.DMSchema)
+	conn, err := e.db.Conn(ctx)
 	if err != nil {
 		return err
 	}
+	defer conn.Close()
+
+	lru := NewStmtLRU(max(16, e.cacheCap/4))
+	defer lru.CloseAll()
+
+	batchSz := e.writeBatchSize
+	if batchSz <= 0 {
+		batchSz = 3000
+	}
+	for start := 0; start < len(rows); start += batchSz {
+		end := start + batchSz
+		if end > len(rows) {
+			end = len(rows)
+		}
+		if err := e.applyBackfillSubBatch(ctx, conn, lru, meta, rows[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *DMTargetExecutor) applyBackfillSubBatch(ctx context.Context, conn *sql.Conn, lru *StmtLRU, meta *model.TableMeta, rows []*model.QueueEvent) error {
+	keyCols := meta.BackfillKeyCols()
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -436,24 +540,50 @@ func (e *DMTargetExecutor) tryBatchInsertChunk(
 	return nil
 }
 
-// ApplySteps executes a DML step group inside a single DM8 transaction.
+// ApplySteps executes a DML step group inside a single per-DB DM8 transaction.
 // Any StepUpdatePartial / StepUpdatePKInPlace affecting 0 rows is returned for UnchangedToast fallback handling.
 func (e *DMTargetExecutor) ApplySteps(ctx context.Context, steps []ApplyStep, lookup MetaLookup) ([]ApplyStep, error) {
 	if len(steps) == 0 {
 		return nil, nil
 	}
-	conn, lru, err := e.getWorkerConn(ctx, "applier")
+	workerKey := "applier"
+	if steps[0].DB != "" {
+		workerKey = "applier:" + steps[0].DB
+	}
+	slot := e.getWorkerSlot(workerKey)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+
+	conn, lru, err := slot.ensure(ctx, e.db, e.cacheCap)
 	if err != nil {
 		return nil, err
 	}
+	var connBroken bool
+	defer func() {
+		if connBroken {
+			slot.reset()
+		}
+	}()
+
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
+		if isConnBrokenError(err) {
+			connBroken = true
+		}
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	resetOnBroken := func(err error) error {
+		if isConnBrokenError(err) {
+			connBroken = true
+		}
+		return err
+	}
+
 	var zeroRowPartials []ApplyStep
-	for _, st := range steps {
+	for i := 0; i < len(steps); i++ {
+		st := steps[i]
 		meta, err := lookup(st.TableOID, st.SchemaVer)
 		if err != nil {
 			return nil, err
@@ -466,10 +596,10 @@ func (e *DMTargetExecutor) ApplySteps(ctx context.Context, steps []ApplyStep, lo
 			}
 			stmt, err := lru.GetOrPrepare(ctx, conn, StmtKey{TableOID: st.TableOID, SchemaVer: st.SchemaVer, SQL: sqlStr})
 			if err != nil {
-				return nil, err
+				return nil, resetOnBroken(err)
 			}
 			if _, err := execTxStmt(ctx, tx, stmt, wrapColArgs(colMetas, boundCols)...); err != nil {
-				return nil, err
+				return nil, resetOnBroken(err)
 			}
 		case StepUpdatePartial, StepUpdatePKInPlace:
 			var newPK []model.TypedPKValue
@@ -489,7 +619,7 @@ func (e *DMTargetExecutor) ApplySteps(ctx context.Context, steps []ApplyStep, lo
 			}
 			stmt, err := lru.GetOrPrepare(ctx, conn, StmtKey{TableOID: st.TableOID, SchemaVer: st.SchemaVer, SQL: sqlStr})
 			if err != nil {
-				return nil, err
+				return nil, resetOnBroken(err)
 			}
 			args := wrapColArgs(setMetas, setCols)
 			for _, p := range whereVals {
@@ -497,39 +627,63 @@ func (e *DMTargetExecutor) ApplySteps(ctx context.Context, steps []ApplyStep, lo
 			}
 			res, err := execTxStmt(ctx, tx, stmt, args...)
 			if err != nil {
-				return nil, err
+				return nil, resetOnBroken(err)
 			}
 			if aff, err := res.RowsAffected(); err == nil && aff == 0 {
 				zeroRowPartials = append(zeroRowPartials, st)
 			}
 		case StepDeleteKeyed:
+			// Coalesce consecutive single-PK deletes on the same table into WHERE "id" IN (?, ?, ...).
+			if len(st.KeyCols) == 1 && len(st.OldPK) == 1 {
+				end := i + 1
+				for end < len(steps) && (end-i) < 200 {
+					nxt := steps[end]
+					if nxt.Kind != StepDeleteKeyed || nxt.TableOID != st.TableOID || nxt.SchemaVer != st.SchemaVer ||
+						len(nxt.KeyCols) != 1 || len(nxt.OldPK) != 1 {
+						break
+					}
+					end++
+				}
+				if end-i > 1 {
+					sqlStr := BuildSinglePKDeleteBatchSQL(meta, st.KeyCols[0], end-i, e.identCase)
+					args := make([]any, 0, end-i)
+					for k := i; k < end; k++ {
+						args = append(args, WrapPKArg(meta, steps[k].OldPK[0]))
+					}
+					if _, err := tx.ExecContext(ctx, sqlStr, args...); err != nil {
+						return nil, resetOnBroken(err)
+					}
+					i = end - 1
+					continue
+				}
+			}
 			sqlStr := BuildCompositePKDeleteSQL(meta, st.KeyCols, e.identCase)
 			stmt, err := lru.GetOrPrepare(ctx, conn, StmtKey{TableOID: st.TableOID, SchemaVer: st.SchemaVer, SQL: sqlStr})
 			if err != nil {
-				return nil, err
+				return nil, resetOnBroken(err)
 			}
 			args := make([]any, len(st.OldPK))
-			for i, p := range st.OldPK {
-				args[i] = WrapPKArg(meta, p)
+			for k, p := range st.OldPK {
+				args[k] = WrapPKArg(meta, p)
 			}
 			if _, err := execTxStmt(ctx, tx, stmt, args...); err != nil {
-				return nil, err
+				return nil, resetOnBroken(err)
 			}
 		case StepInsertKeyless:
 			colNames := make([]string, len(st.NewCols))
 			colMetas := make([]model.ColumnMeta, len(st.NewCols))
-			for i, c := range st.NewCols {
-				colNames[i] = c.Name
+			for k, c := range st.NewCols {
+				colNames[k] = c.Name
 				cm, _ := meta.ColByName(c.Name)
-				colMetas[i] = cm
+				colMetas[k] = cm
 			}
 			sqlStr := BuildSingleRowInsertSQL(meta, colNames, e.identCase)
 			stmt, err := lru.GetOrPrepare(ctx, conn, StmtKey{TableOID: st.TableOID, SchemaVer: st.SchemaVer, SQL: sqlStr})
 			if err != nil {
-				return nil, err
+				return nil, resetOnBroken(err)
 			}
 			if _, err := execTxStmt(ctx, tx, stmt, wrapColArgs(colMetas, st.NewCols)...); err != nil {
-				return nil, err
+				return nil, resetOnBroken(err)
 			}
 		case StepUpdateKeyless:
 			sqlStr, boundCols, colMetas, err := BuildKeylessUpdateSQL(meta, st.NewCols, st.OldCols, e.identCase)
@@ -540,7 +694,7 @@ func (e *DMTargetExecutor) ApplySteps(ctx context.Context, steps []ApplyStep, lo
 				continue
 			}
 			if _, err := tx.ExecContext(ctx, sqlStr, wrapColArgs(colMetas, boundCols)...); err != nil {
-				return nil, err
+				return nil, resetOnBroken(err)
 			}
 		case StepDeleteKeyless:
 			sqlStr, boundCols, colMetas, err := BuildKeylessDeleteSQL(meta, st.OldCols, e.identCase)
@@ -548,12 +702,12 @@ func (e *DMTargetExecutor) ApplySteps(ctx context.Context, steps []ApplyStep, lo
 				return nil, err
 			}
 			if _, err := tx.ExecContext(ctx, sqlStr, wrapColArgs(colMetas, boundCols)...); err != nil {
-				return nil, err
+				return nil, resetOnBroken(err)
 			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, resetOnBroken(err)
 	}
 	return zeroRowPartials, nil
 }

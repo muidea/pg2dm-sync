@@ -49,7 +49,7 @@ func (m *liveMemoryDM) ApplyBackfillChunk(_ context.Context, _ *model.TableMeta,
 		colMap := make(map[string]model.ColValueData, len(ev.NewCols))
 		for _, c := range ev.NewCols {
 			colMap[c.Name] = c
-			if c.Name == "id" {
+			if c.Name == "id" || c.Name == "uid" {
 				pk = string(c.Data)
 			}
 		}
@@ -148,7 +148,11 @@ func (s *liveWatermarkSrc) ReadChunk(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	r, err := tx.Query(ctx, query, args...)
+	var out []*model.QueueEvent
+	var maxPK []model.TypedPKValue
+	var approx int
+	qArgs := append([]any{pgx.QueryResultFormats{pgx.TextFormatCode}}, args...)
+	r, err := tx.Query(ctx, query, qArgs...)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -161,29 +165,25 @@ func (s *liveWatermarkSrc) ReadChunk(
 		}
 	}
 
-	var out []*model.QueueEvent
-	var maxPK []model.TypedPKValue
-	var approx int
 	for r.Next() {
-		vals, err := r.Values()
-		if err != nil {
-			return nil, nil, 0, err
-		}
+		rawFields := r.RawValues()
 		cols := make([]model.ColValueData, len(nonGen))
 		for i, cm := range nonGen {
-			if vals[i] == nil {
+			if rawFields[i] == nil {
 				cols[i] = model.ColValueData{Name: cm.Name, Kind: model.ColNull}
 				continue
 			}
-			var data []byte
-			isBin := false
-			if b, ok := vals[i].([]byte); ok {
-				data = append([]byte(nil), b...)
-				isBin = cm.PGType == "bytea"
-			} else {
-				data = []byte(fmt.Sprint(vals[i]))
+			if cm.PGOID == 17 || strings.EqualFold(cm.PGType, "bytea") {
+				dec, err := cdc.DecodePGByteaText(rawFields[i])
+				if err != nil {
+					return nil, nil, 0, err
+				}
+				cols[i] = model.ColValueData{Name: cm.Name, Kind: model.ColValue, Data: dec, Binary: true}
+				approx += len(dec) + 24
+				continue
 			}
-			cols[i] = model.ColValueData{Name: cm.Name, Kind: model.ColValue, Data: data, Binary: isBin}
+			data := append([]byte(nil), rawFields[i]...)
+			cols[i] = model.ColValueData{Name: cm.Name, Kind: model.ColValue, Data: data}
 			approx += len(data) + 24
 		}
 		out = append(out, &model.QueueEvent{
@@ -230,6 +230,7 @@ func TestLivePG17LogicalReplicationPipeline(t *testing.T) {
 	// Setup schema: table with external TOAST text + bytea + STORED generated col, UNLOGGED table, partitioned table, indexes, control tables.
 	setupSQLs := []string{
 		`DROP TABLE IF EXISTS public.orders_toast CASCADE`,
+		`DROP TABLE IF EXISTS public.orders_typed CASCADE`,
 		`DROP TABLE IF EXISTS public.unlogged_tmp CASCADE`,
 		`DROP TABLE IF EXISTS public.part_parent CASCADE`,
 		`DROP TABLE IF EXISTS public._pg2dm_heartbeat CASCADE`,
@@ -241,6 +242,13 @@ func TestLivePG17LogicalReplicationPipeline(t *testing.T) {
 			doc TEXT NOT NULL,
 			raw_bin BYTEA,
 			gen_len INT GENERATED ALWAYS AS (char_length(status)) STORED
+		)`,
+		`CREATE TABLE public.orders_typed (
+			uid UUID PRIMARY KEY,
+			amount NUMERIC(18,2) NOT NULL,
+			meta JSONB NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL,
+			payload BYTEA
 		)`,
 		`ALTER TABLE public.orders_toast ALTER COLUMN doc SET STORAGE EXTERNAL`,
 		`CREATE INDEX idx_orders_status ON public.orders_toast (status)`,
@@ -271,11 +279,14 @@ func TestLivePG17LogicalReplicationPipeline(t *testing.T) {
 	if len(unlogged) != 1 || unlogged[0] != "public.unlogged_tmp" {
 		t.Fatalf("expected UNLOGGED public.unlogged_tmp filtered, got %v", unlogged)
 	}
-	var ordersOID uint32
+	var ordersOID, typedOID uint32
 	foundPartParent, foundPartChild := false, false
 	for _, tbl := range elig {
 		if tbl.Schema == "public" && tbl.Table == "orders_toast" {
 			ordersOID = tbl.OID
+		}
+		if tbl.Schema == "public" && tbl.Table == "orders_typed" {
+			typedOID = tbl.OID
 		}
 		if tbl.Table == "part_parent" {
 			foundPartParent = true
@@ -284,13 +295,18 @@ func TestLivePG17LogicalReplicationPipeline(t *testing.T) {
 			foundPartChild = true
 		}
 	}
-	if ordersOID == 0 || !foundPartParent || foundPartChild {
-		t.Fatalf("unexpected partition/table discovery: ordersOID=%d parent=%v child=%v elig=%+v",
-			ordersOID, foundPartParent, foundPartChild, elig)
+	if ordersOID == 0 || typedOID == 0 || !foundPartParent || foundPartChild {
+		t.Fatalf("unexpected partition/table discovery: ordersOID=%d typedOID=%d parent=%v child=%v elig=%+v",
+			ordersOID, typedOID, foundPartParent, foundPartChild, elig)
 	}
 
 	schemaMap := make(map[string]string)
 	sum, err := insp.InspectTableMeta(ctx, "live_db", "public", "orders_toast", ordersOID, verNum,
+		ddl.DefaultDMParams(), "db_only", "preserve", schemaMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sumTyped, err := insp.InspectTableMeta(ctx, "live_db", "public", "orders_typed", typedOID, verNum,
 		ddl.DefaultDMParams(), "db_only", "preserve", schemaMap)
 	if err != nil {
 		t.Fatal(err)
@@ -347,6 +363,10 @@ func TestLivePG17LogicalReplicationPipeline(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := pool.Exec(ctx, `INSERT INTO public.orders_typed (uid, amount, meta, created_at, payload) VALUES ($1, 1234.50, '{"env":"prod"}'::jsonb, '2026-12-17 08:00:00Z'::timestamptz, $2)`,
+		"550e8400-e29b-41d4-a716-446655440000", []byte{0xca, 0xfe}); err != nil {
+		t.Fatal(err)
+	}
 
 	// Create NOEXPORT slot for watermark backfill + streaming CDC.
 	mainConn, err := pgconn.Connect(ctx, replDSN)
@@ -376,6 +396,7 @@ func TestLivePG17LogicalReplicationPipeline(t *testing.T) {
 	defer st.Close()
 
 	_ = st.SaveTableMeta("live_db", sum.Meta)
+	_ = st.SaveTableMeta("live_db", sumTyped.Meta)
 	_ = st.SaveDBState(&model.DBState{
 		DB:           "live_db",
 		Status:       model.StateStreamingWithBackfill,
@@ -439,7 +460,7 @@ func TestLivePG17LogicalReplicationPipeline(t *testing.T) {
 		bgWG.Wait()
 	}()
 
-	// Execute Watermark backfill; DURING open window, update id=2 (real pgoutput 'u'!) and delete id=3!
+	// Execute concurrent 2-table Watermark backfill (orders_toast + orders_typed with uuid/numeric/jsonb/timestamptz/bytea)!
 	wmSrc := &liveWatermarkSrc{
 		pool: pool,
 		afterFirstChunk: func(c context.Context) {
@@ -451,24 +472,43 @@ func TestLivePG17LogicalReplicationPipeline(t *testing.T) {
 			}
 		},
 	}
+	wmSrcTyped := &liveWatermarkSrc{pool: pool}
 	wmRunner := backfill.NewWatermarkRunner("live_db", "_pg2dm_signal", 100, false, "preserve", st, wmSrc, dmTarget, nil, nil, barriers, nil)
-	if err := wmRunner.RunTable(ctx, sum.Meta, 3, 1); err != nil {
-		t.Fatalf("WatermarkRunner failed: %v", err)
-	}
+	wmRunnerTyped := backfill.NewWatermarkRunner("live_db", "_pg2dm_signal", 100, false, "preserve", st, wmSrcTyped, dmTarget, nil, nil, barriers, nil)
+
+	var wmWG sync.WaitGroup
+	wmWG.Add(2)
+	go func() {
+		defer wmWG.Done()
+		if err := wmRunner.RunTable(ctx, sum.Meta, 3, 1); err != nil {
+			t.Errorf("WatermarkRunner orders_toast failed: %v", err)
+		}
+	}()
+	go func() {
+		defer wmWG.Done()
+		if err := wmRunnerTyped.RunTable(ctx, sumTyped.Meta, 1, 1); err != nil {
+			t.Errorf("WatermarkRunner orders_typed failed: %v", err)
+		}
+	}()
+	wmWG.Wait()
 
 	// Wait until window UPDATE & DELETE settle on dmTarget.
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		snap := dmTarget.snapshot()
-		if r2, ok := snap["2"]; ok && string(r2.cols["status"].Data) == "PAID" && len(snap) == 2 {
+		if r2, ok := snap["2"]; ok && string(r2.cols["status"].Data) == "PAID" && snap["550e8400-e29b-41d4-a716-446655440000"].cols != nil && len(snap) == 3 {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 
 	snap := dmTarget.snapshot()
-	if len(snap) != 2 {
-		t.Fatalf("expected exactly 2 rows (id=3 deleted, never resurrected), got %d keys=%v", len(snap), keysOf(snap))
+	if len(snap) != 3 {
+		t.Fatalf("expected exactly 3 rows across orders_toast + orders_typed (id=3 deleted), got %d keys=%v", len(snap), keysOf(snap))
+	}
+	typedRow, ok := snap["550e8400-e29b-41d4-a716-446655440000"]
+	if !ok || string(typedRow.cols["amount"].Data) != "1234.50" || len(typedRow.cols["payload"].Data) != 2 || typedRow.cols["payload"].Data[0] != 0xca {
+		t.Fatalf("orders_typed text-protocol decoding failed: %+v", typedRow.cols)
 	}
 	if string(snap["1"].cols["doc"].Data) != doc1 || len(snap["1"].cols["raw_bin"].Data) != 4 || binary.BigEndian.Uint32(snap["1"].cols["raw_bin"].Data) != 0xdeadbeef {
 		t.Fatalf("id=1 doc/bytea mismatch")
@@ -482,7 +522,7 @@ func TestLivePG17LogicalReplicationPipeline(t *testing.T) {
 	}
 
 	// Finally test real PG TRUNCATE propagation.
-	if _, err := pool.Exec(ctx, `TRUNCATE TABLE public.orders_toast`); err != nil {
+	if _, err := pool.Exec(ctx, `TRUNCATE TABLE public.orders_toast, public.orders_typed`); err != nil {
 		t.Fatal(err)
 	}
 	deadline = time.Now().Add(10 * time.Second)

@@ -2,9 +2,12 @@ package applier
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/muidea/pg2dm-sync/internal/backfill"
 	"github.com/muidea/pg2dm-sync/internal/config"
@@ -392,3 +395,170 @@ func TestApplierEndToEndWatermarkAndUnchangedToastConsistency(t *testing.T) {
 		t.Fatalf("expected 0 rows after TRUNCATE, got %v", fmt.Sprint(dmTarget.rows))
 	}
 }
+
+func TestCoalesceCausalOrderBarrierSplitAndPauseResumeLifecycle(t *testing.T) {
+	// 1. Cross-PK causal order preserved on unique keys: UPSERT(pk=3) -> DELETE(pk=2) -> UPSERT(pk=3) => DELETE(2) then UPSERT(3)!
+	meta := &model.TableMeta{
+		TableOID: 70, SchemaVer: 1, Schema: "public", Table: "u_tbl", DMSchema: "db", DMTable: "u_tbl",
+		PKs:  []string{"id"},
+		Cols: []model.ColumnMeta{{Name: "id", PGOID: 20, PGType: "int8", DMType: "BIGINT", IsPK: true}, {Name: "email", PGOID: 25, PGType: "text", DMType: "CLOB"}},
+	}
+	lookup := func(_, _ uint32) (*model.TableMeta, error) { return meta, nil }
+	events := []*model.QueueEvent{
+		{Op: model.OpInsert, DB: "db", TableOID: 70, SchemaVer: 1, NewCols: []model.ColValueData{{Name: "id", Kind: model.ColValue, Data: []byte("3")}, {Name: "email", Kind: model.ColValue, Data: []byte("old@x")}}},
+		{Op: model.OpDelete, DB: "db", TableOID: 70, SchemaVer: 1, OldCols: []model.ColValueData{{Name: "id", Kind: model.ColValue, Data: []byte("2")}}},
+		{Op: model.OpInsert, DB: "db", TableOID: 70, SchemaVer: 1, NewCols: []model.ColValueData{{Name: "id", Kind: model.ColValue, Data: []byte("3")}, {Name: "email", Kind: model.ColValue, Data: []byte("from2@x")}}},
+		{Op: model.OpBackfillChunkBarrier, DB: "db", Schema: "public", Table: "u_tbl", Barrier: &model.BarrierPayload{ChunkID: 1, Table: "public.u_tbl"}},
+	}
+	groups, err := CoalesceEvents(events, false, lookup)
+	if err != nil || len(groups) != 2 {
+		t.Fatalf("expected separate DML group and Barrier group, got len=%d err=%v", len(groups), err)
+	}
+	steps := groups[0].Steps
+	if len(steps) != 2 || steps[0].Kind != StepDeleteKeyed || steps[0].OldPK[0].TextVal != "2" || steps[1].Kind != StepUpsert || steps[1].NewPK[0].TextVal != "3" {
+		t.Fatalf("causal cross-PK order broken: %+v", steps)
+	}
+
+	// 2. WorkerApplier Run loop stays alive on pause_db error and resumes seamlessly when Status switches back to STREAMING.
+	st, err := store.Open(config.StorageConfig{
+		DataDir: t.TempDir(), MaxLocalQueueMB: 100, PebbleCacheMB: 4, PebbleMemTableMB: 2, CompactDeleteThresholdMB: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.SaveTableMeta("db", meta)
+	_ = st.SaveDBState(&model.DBState{DB: "db", Status: model.StateStreaming})
+
+	cfg := config.DefaultConfig()
+	cfg.Server.AdminToken = "tok"
+	cfg.SourcePG.Host = "127.0.0.1"
+	cfg.SourcePG.User = "repl"
+	cfg.TargetDM.Host = "127.0.0.1"
+	cfg.TargetDM.User = "ARCH"
+	cfg.Sync.BatchFlushInterval = config.Duration{Duration: 20 * time.Millisecond}
+
+	var mu sync.Mutex
+	failNext := true
+	appliedCount := 0
+	mockTarget := &errSwitchDMTarget{onStep: func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if failNext {
+			return errors.New("constraint violation (non-transient)")
+		}
+		appliedCount++
+		return nil
+	}}
+	ap := NewWorkerApplier("db", cfg, st, mockTarget, nil, nil, ApplyMetricsHooks{}, nil, func(reason string) {
+		_, _ = st.UpdateDBState("db", func(s *model.DBState) {
+			s.Status = model.StatePaused
+			s.LastError = reason
+		})
+	})
+
+	_ = st.AppendTxEvents("db", 0x10, 0x10, []*model.QueueEvent{
+		{Op: model.OpInsert, DB: "db", TableOID: 70, SchemaVer: 1, Schema: "public", Table: "u_tbl", CommitLSN: 0x10, NewCols: []model.ColValueData{{Name: "id", Kind: model.ColValue, Data: []byte("1")}, {Name: "email", Kind: model.ColValue, Data: []byte("a@b")}}},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- ap.Run(ctx) }()
+
+	// Wait for WorkerApplier to flip DBState -> PAUSED without exiting Run!
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := st.GetDBState("db")
+		if cur != nil && cur.Status == model.StatePaused {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	select {
+	case err := <-doneCh:
+		t.Fatalf("WorkerApplier exited on pause_db instead of waiting for resume: %v", err)
+	default:
+	}
+
+	// Fix error condition & resume DB -> WorkerApplier applies pending event automatically!
+	mu.Lock()
+	failNext = false
+	mu.Unlock()
+	_, _ = st.UpdateDBState("db", func(s *model.DBState) { s.Status = model.StateStreaming })
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		c := appliedCount
+		mu.Unlock()
+		if c > 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	c := appliedCount
+	mu.Unlock()
+	if c == 0 {
+		t.Fatalf("WorkerApplier did not resume applying after StatePaused -> StateStreaming")
+	}
+	cancel()
+	<-doneCh
+
+	// 3. DLQ on OpBackfillChunkBarrier notifies BarrierTracker and deletes bf_chunk.
+	cfgDLQ := *cfg
+	cfgDLQ.Sync.OnApplyError = "dlq"
+	barriers := backfill.NewBarrierTracker()
+	waitCh := barriers.Register(9)
+	_ = st.WriteBackfillChunk("db", "public.u_tbl", 9, []*model.QueueEvent{{Op: model.OpInsert, TableOID: 70, SchemaVer: 1, NewCols: []model.ColValueData{{Name: "id", Kind: model.ColValue, Data: []byte("99")}}}})
+	_ = st.WriteWatermarkBarrierAndEvents("db", 0x90, 0x90, &model.QueueEvent{
+		Op: model.OpBackfillChunkBarrier, DB: "db", TableOID: 70, SchemaVer: 1, Schema: "public", Table: "u_tbl",
+		Barrier: &model.BarrierPayload{ChunkID: 9, Table: "public.u_tbl"},
+	}, nil)
+	dlqAp := NewWorkerApplier("db", &cfgDLQ, st, &errSwitchDMTarget{onChunk: func() error {
+		return errors.New("bad column value")
+	}}, nil, barriers, ApplyMetricsHooks{}, nil, nil)
+	if _, err := dlqAp.ProcessOnce(context.Background()); err != nil {
+		t.Fatalf("DLQ ProcessOnce failed: %v", err)
+	}
+	if err := <-waitCh; err == nil {
+		t.Fatalf("expected non-nil error notification to unblock BarrierTracker on barrier DLQ")
+	}
+	if remChunk, _ := st.ReadBackfillChunk("db", "public.u_tbl", 9); len(remChunk) != 0 {
+		t.Fatalf("expected bf_chunk deleted on barrier DLQ")
+	}
+
+	// 4. BuildDMDSN includes SSL parameters.
+	dmCfg := cfg.TargetDM
+	dmCfg.SSLFilesPath = "/etc/dm/certs"
+	dmCfg.SSLCertPath = "/etc/dm/c.pem"
+	dmCfg.SSLKeyPath = "/etc/dm/k.pem"
+	dsn := BuildDMDSN(dmCfg)
+	if !strings.Contains(dsn, "sslFilesPath=") || !strings.Contains(dsn, "sslCertPath=") || !strings.Contains(dsn, "sslKeyPath=") {
+		t.Fatalf("BuildDMDSN missing SSL parameters: %s", dsn)
+	}
+}
+
+type errSwitchDMTarget struct {
+	onStep  func() error
+	onChunk func() error
+}
+
+func (e *errSwitchDMTarget) ApplySteps(_ context.Context, _ []ApplyStep, _ MetaLookup) ([]ApplyStep, error) {
+	if e.onStep != nil {
+		return nil, e.onStep()
+	}
+	return nil, nil
+}
+func (e *errSwitchDMTarget) ApplyBackfillChunk(_ context.Context, _ *model.TableMeta, _ []*model.QueueEvent) error {
+	if e.onChunk != nil {
+		return e.onChunk()
+	}
+	return nil
+}
+func (e *errSwitchDMTarget) ExecDDL(_ context.Context, _ uint32, _ []string) error { return nil }
+func (e *errSwitchDMTarget) EnsureIndexOnline(_ context.Context, _ *model.TableMeta, _ model.IndexMeta) error {
+	return nil
+}
+func (e *errSwitchDMTarget) Close() error { return nil }

@@ -2,6 +2,7 @@ package applier
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"github.com/muidea/pg2dm-sync/internal/model"
 	"github.com/muidea/pg2dm-sync/internal/store"
 )
+
+var errWorkerPaused = errors.New("worker paused")
 
 // SourceRowFetcher fetches a current complete row (including TOAST columns) from PostgreSQL
 // when a partial UnchangedToast UPDATE finds 0 rows on DM8 past the backfill cursor (§3.5).
@@ -115,29 +118,33 @@ func (a *WorkerApplier) ProcessOnce(ctx context.Context) (int, error) {
 	// Execute group by group, mapping each group back to its exact Pebble record slice for safe partial acking!
 	recIdx := 0
 	for _, grp := range groups {
-		// Determine record slice belonging to this group.
-		startIdx := recIdx
-		for recIdx < len(recs) {
-			ev := recs[recIdx].Event
-			if grp.BarrierEv != nil && ev == grp.BarrierEv {
-				recIdx++
-				break
+		var grpRecs []store.QueueRecord
+		if grp.BarrierEv != nil {
+			if recIdx >= len(recs) || recs[recIdx].Event != grp.BarrierEv {
+				return 0, fmt.Errorf("applier barrier group alignment mismatch at index %d", recIdx)
 			}
-			if ev.Op == model.OpDDL || ev.Op == model.OpTruncate || ev.Op == model.OpBackfillChunkBarrier {
-				// Shouldn't happen before reaching grp.BarrierEv
-				break
-			}
+			grpRecs = recs[recIdx : recIdx+1]
 			recIdx++
+		} else {
+			startIdx := recIdx
+			for recIdx < len(recs) {
+				ev := recs[recIdx].Event
+				if ev.Op == model.OpDDL || ev.Op == model.OpTruncate || ev.Op == model.OpBackfillChunkBarrier {
+					break
+				}
+				recIdx++
+			}
+			grpRecs = recs[startIdx:recIdx]
 		}
-		if grp.BarrierEv == nil {
-			recIdx = len(recs)
-		}
-		grpRecs := recs[startIdx:recIdx]
 		if len(grpRecs) == 0 {
 			continue
 		}
 
 		if err := a.executeGroupWithRetry(ctx, grp, grpRecs, metaLookup); err != nil {
+			if errors.Is(err, errWorkerPaused) {
+				// Keep WorkerApplier Run loop alive while PAUSED so POST /resume seamlessly resumes applying.
+				return 0, nil
+			}
 			return 0, err
 		}
 	}
@@ -183,6 +190,10 @@ func (a *WorkerApplier) executeGroupWithRetry(
 
 		// Non-transient error: handle per on_apply_error policy (§5.2).
 		if a.cfg.Sync.OnApplyError == "dlq" {
+			if a.logger != nil && a.cfg.Server.DebugLogRowValues {
+				a.logger.Debug("routing failed events to DLQ (debug_log_row_values enabled)",
+					"db", a.dbName, "count", len(grpRecs), "error", err, "first_op", grpRecs[0].Event.Op.String())
+			}
 			for _, r := range grpRecs {
 				if _, dlqErr := a.store.AppendDLQ(a.dbName, r.Event, err.Error(), retries); dlqErr != nil {
 					return dlqErr
@@ -196,13 +207,30 @@ func (a *WorkerApplier) executeGroupWithRetry(
 				dropped += r.RawBytes
 			}
 			last := grpRecs[len(grpRecs)-1]
-			return a.store.AckQueueRange(a.dbName, grpRecs[0].Key, last.Key, last.CommitLSN, dropped, nil)
+			appliedLSN := last.CommitLSN
+			if last.Event != nil && last.Event.TxEndLSN > appliedLSN {
+				appliedLSN = last.Event.TxEndLSN
+			}
+			var bfAck *store.BackfillAckUpdate
+			if grp.BarrierEv != nil && grp.BarrierEv.Op == model.OpBackfillChunkBarrier && grp.BarrierEv.Barrier != nil {
+				bfAck = &store.BackfillAckUpdate{
+					Table:   grp.BarrierEv.Barrier.Table,
+					ChunkID: grp.BarrierEv.Barrier.ChunkID,
+				}
+			}
+			if ackErr := a.store.AckQueueRange(a.dbName, grpRecs[0].Key, last.Key, appliedLSN, dropped, bfAck); ackErr != nil {
+				return ackErr
+			}
+			if bfAck != nil && a.barriers != nil {
+				a.barriers.Notify(bfAck.ChunkID, err)
+			}
+			return nil
 		}
 
 		if a.onPauseWorker != nil {
 			a.onPauseWorker(err.Error())
 		}
-		return fmt.Errorf("apply error (paused db %s): %w", a.dbName, err)
+		return fmt.Errorf("%w: %s: %v", errWorkerPaused, a.dbName, err)
 	}
 }
 
@@ -253,13 +281,16 @@ func (a *WorkerApplier) executeGroupOnce(
 				return err
 			}
 			fq := bEv.Schema + "." + bEv.Table
-			if bfSt, _ := a.store.GetBackfillState(a.dbName, fq); bfSt != nil && !bfSt.Done {
-				bfSt.LastPK = nil
-				bfSt.DoneChunks = 0
-				bfSt.DoneRows = 0
-				_ = a.store.SaveBackfillState(a.dbName, bfSt)
-				_ = a.store.ClearTableBackfillChunks(a.dbName, fq)
+			if err := a.store.UpdateBackfillState(a.dbName, fq, func(bfSt *model.BackfillTableState) {
+				if !bfSt.Done {
+					bfSt.LastPK = nil
+					bfSt.DoneChunks = 0
+					bfSt.DoneRows = 0
+				}
+			}); err != nil {
+				return err
 			}
+			_ = a.store.ClearTableBackfillChunks(a.dbName, fq)
 			if a.hooks.OnApplyEvent != nil {
 				a.hooks.OnApplyEvent(a.dbName, "truncate", 1)
 			}
@@ -371,6 +402,7 @@ func (a *WorkerApplier) handleZeroRowPartials(ctx context.Context, partials []Ap
 		}
 		repairSteps = append(repairSteps, ApplyStep{
 			Kind:      StepUpsert,
+			DB:        a.dbName,
 			TableOID:  st.TableOID,
 			SchemaVer: st.SchemaVer,
 			Schema:    st.Schema,

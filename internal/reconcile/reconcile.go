@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"sort"
@@ -14,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"gitee.com/chunanyong/dm"
 	"github.com/robfig/cron/v3"
 
 	"github.com/muidea/pg2dm-sync/internal/config"
@@ -221,10 +224,29 @@ func (r *Reconciler) verifyTable(ctx context.Context, pair SourceTargetPair, met
 
 // CanonicalizeValue normalizes PG and DM8 values into a deterministic cross-DB representation (§5.3).
 func CanonicalizeValue(val any, pgType string, dmCompatMode int) string {
+	val = unwrapDriverLOB(val)
 	if val == nil {
 		return "<NULL>"
 	}
-	s := strings.TrimSpace(fmt.Sprint(val))
+
+	var s string
+	var byteSlice []byte
+	var isBytes bool
+	switch v := val.(type) {
+	case []byte:
+		byteSlice = v
+		isBytes = true
+		s = strings.TrimSpace(string(v))
+	case [16]byte:
+		if strings.EqualFold(pgType, "uuid") {
+			s = fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", v[0:4], v[4:6], v[6:8], v[8:10], v[10:16])
+		} else {
+			s = strings.TrimSpace(string(v[:]))
+		}
+	default:
+		s = strings.TrimSpace(fmt.Sprint(val))
+	}
+
 	if dmCompatMode == 2 && s == "" {
 		return "<NULL>"
 	}
@@ -240,32 +262,100 @@ func CanonicalizeValue(val any, pgType string, dmCompatMode int) string {
 		if r, ok := new(big.Rat).SetString(s); ok {
 			return "num:" + r.RatString()
 		}
+	case pt == "uuid":
+		return "uuid:" + strings.ToLower(s)
 	case strings.HasPrefix(pt, "timestamp"):
 		if tVal, ok := val.(time.Time); ok {
 			return "ts:" + fmt.Sprintf("%d", tVal.UTC().UnixMicro())
 		}
-		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999Z07:00", "2006-01-02 15:04:05.999999", "2006-01-02 15:04:05"} {
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			"2006-01-02 15:04:05.999999999Z07:00",
+			"2006-01-02 15:04:05.999999999-07",
+			"2006-01-02 15:04:05.999999999+00",
+			"2006-01-02 15:04:05.999999Z07:00",
+			"2006-01-02 15:04:05.999999",
+			"2006-01-02 15:04:05Z07:00",
+			"2006-01-02 15:04:05",
+		} {
 			if parsed, err := time.Parse(layout, s); err == nil {
 				return "ts:" + fmt.Sprintf("%d", parsed.UTC().UnixMicro())
 			}
 		}
 	case pt == "bytea":
-		if b, ok := val.([]byte); ok {
-			return "hex:" + hex.EncodeToString(b)
+		if isBytes {
+			return "hex:" + hex.EncodeToString(byteSlice)
+		}
+		if strings.HasPrefix(s, `\x`) || strings.HasPrefix(s, `\X`) {
+			if dec, err := hex.DecodeString(s[2:]); err == nil {
+				return "hex:" + hex.EncodeToString(dec)
+			}
 		}
 	}
 	return "v:" + s
 }
 
-// RowsDigest computes a sorted SHA-256 checksum over canonicalized rows across PG and DM8.
+func unwrapDriverLOB(val any) any {
+	switch v := val.(type) {
+	case nil:
+		return nil
+	case *dm.DmClob:
+		if v == nil || !v.Valid {
+			return nil
+		}
+		n, err := v.GetLength()
+		if err != nil || n == 0 {
+			return ""
+		}
+		txt, err := v.ReadString(1, int(n))
+		if err != nil && !errors.Is(err, io.EOF) {
+			return ""
+		}
+		return txt
+	case dm.DmClob:
+		c := v
+		return unwrapDriverLOB(&c)
+	case *dm.DmBlob:
+		if v == nil || !v.Valid {
+			return nil
+		}
+		n, err := v.GetLength()
+		if err != nil || n == 0 {
+			return []byte{}
+		}
+		buf := make([]byte, int(n))
+		k, err := v.ReadAt(1, buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return []byte{}
+		}
+		return buf[:k]
+	case dm.DmBlob:
+		b := v
+		return unwrapDriverLOB(&b)
+	default:
+		return val
+	}
+}
+
+// RowsDigest computes a sorted SHA-256 checksum over canonicalized rows across PG and DM8,
+// filtering out PG generated columns so column indexes remain aligned.
 func RowsDigest(rows [][]any, meta *model.TableMeta, dmCompatMode int) string {
+	var nonGenCols []model.ColumnMeta
+	if meta != nil {
+		nonGenCols = make([]model.ColumnMeta, 0, len(meta.Cols))
+		for _, c := range meta.Cols {
+			if !c.IsGenerated {
+				nonGenCols = append(nonGenCols, c)
+			}
+		}
+	}
 	lines := make([]string, len(rows))
 	for i, row := range rows {
 		parts := make([]string, len(row))
 		for cIdx, v := range row {
 			pgType := ""
-			if meta != nil && cIdx < len(meta.Cols) {
-				pgType = meta.Cols[cIdx].PGType
+			if cIdx < len(nonGenCols) {
+				pgType = nonGenCols[cIdx].PGType
 			}
 			parts[cIdx] = CanonicalizeValue(v, pgType, dmCompatMode)
 		}

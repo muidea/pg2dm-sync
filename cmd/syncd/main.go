@@ -53,7 +53,7 @@ func main() {
 	}
 
 	if err := cp.Start(ctx); err != nil {
-		logger.Error("control plane stopped with error", "error", err)
+		logger.Error("control plane stopped with error", "error", config.RedactText(err.Error(), cfg.SourcePG.Password, cfg.TargetDM.Password, cfg.Server.AdminToken))
 		os.Exit(1)
 	}
 

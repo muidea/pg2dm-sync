@@ -141,7 +141,10 @@ func CreateSlotSQL(slotName string, pgVersionNum int, exportSnapshot bool) strin
 func BuildCreatePublicationSQL(pubName, mode string, pgVersionNum int) string {
 	qPub := quotePGIdent(pubName)
 	if mode == "explicit_tables" {
-		return fmt.Sprintf("CREATE PUBLICATION %s", qPub)
+		if pgVersionNum >= 130000 {
+			return fmt.Sprintf("CREATE PUBLICATION %s WITH (publish = 'insert, update, delete, truncate', publish_via_partition_root = true)", qPub)
+		}
+		return fmt.Sprintf("CREATE PUBLICATION %s WITH (publish = 'insert, update, delete, truncate')", qPub)
 	}
 	if pgVersionNum >= 130000 {
 		return fmt.Sprintf(
@@ -263,9 +266,9 @@ type EligibleTableRow struct {
 // and child partitions when PG>=13 with publish_via_partition_root) (§3.1).
 func (in *Inspector) DiscoverTables(ctx context.Context, pgVersionNum int, pubMode, heartbeatTbl, signalTbl string) (eligible []EligibleTableRow, unlogged []string, err error) {
 	partFilter := ""
-	if pgVersionNum >= 130000 && pubMode == "for_all_tables" {
+	if pgVersionNum >= 130000 {
 		partFilter = "AND NOT c.relispartition"
-	} else if pgVersionNum < 130000 {
+	} else {
 		// On PG <13 partitioned parent tables have relkind='p' and do not emit rows directly.
 		partFilter = "AND c.relkind = 'r'"
 	}
@@ -407,6 +410,17 @@ func (in *Inspector) InspectTableMeta(
 	for i := range meta.Cols {
 		if pkSet[meta.Cols[i].Name] {
 			meta.Cols[i].IsPK = true
+		}
+	}
+	// Promote widest non-PK string columns to CLOB when row inline footprint exceeds 45% page limit (§4.2)
+	// and keep TableMeta.HasLOB synchronized so DM Applier avoids 2D array binding on promoted LOB columns.
+	adjustedCols, _ := ddl.AdjustTableForPageLimit(meta.Cols, dmParams)
+	meta.Cols = adjustedCols
+	meta.HasLOB = false
+	for _, c := range meta.Cols {
+		if c.IsLOB && !c.IsGenerated {
+			meta.HasLOB = true
+			break
 		}
 	}
 

@@ -5,6 +5,7 @@
 package applier
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -29,17 +30,18 @@ const (
 
 // ApplyStep is a single execution unit produced by CoalesceRecords.
 type ApplyStep struct {
-	Kind       StepKind
-	TableOID   uint32
-	SchemaVer  uint32
-	Schema     string
-	Table      string
-	NewCols    []model.ColValueData
-	OldCols    []model.ColValueData
-	KeyCols    []string
-	OldPK      []model.TypedPKValue
-	NewPK      []model.TypedPKValue
-	SourceEv   *model.QueueEvent
+	Kind      StepKind
+	DB        string
+	TableOID  uint32
+	SchemaVer uint32
+	Schema    string
+	Table     string
+	NewCols   []model.ColValueData
+	OldCols   []model.ColValueData
+	KeyCols   []string
+	OldPK     []model.TypedPKValue
+	NewPK     []model.TypedPKValue
+	SourceEv  *model.QueueEvent
 }
 
 // StepGroup is a contiguous list of steps ending at a barrier or batch end.
@@ -52,16 +54,15 @@ type StepGroup struct {
 type MetaLookup func(tableOID, schemaVer uint32) (*model.TableMeta, error)
 
 // CoalesceEvents converts ordered queue events into barrier-delimited execution groups (§3.5).
+// DML segments and hard barriers (OpDDL/OpTruncate/OpBackfillChunkBarrier) are emitted as separate groups
+// so DML retries or DLQ handling stay isolated from barrier execution and acknowledgment.
 func CoalesceEvents(events []*model.QueueEvent, preserveTxOrder bool, lookup MetaLookup) ([]StepGroup, error) {
 	var groups []StepGroup
 	var segment []*model.QueueEvent
 
 	flushSegment := func(barrier *model.QueueEvent) error {
-		if len(segment) == 0 && barrier == nil {
-			return nil
-		}
-		var steps []ApplyStep
 		if len(segment) > 0 {
+			var steps []ApplyStep
 			var err error
 			if preserveTxOrder {
 				steps, err = buildSequentialSteps(segment, lookup)
@@ -71,9 +72,14 @@ func CoalesceEvents(events []*model.QueueEvent, preserveTxOrder bool, lookup Met
 			if err != nil {
 				return err
 			}
+			if len(steps) > 0 {
+				groups = append(groups, StepGroup{Steps: steps})
+			}
+			segment = nil
 		}
-		groups = append(groups, StepGroup{Steps: steps, BarrierEv: barrier})
-		segment = nil
+		if barrier != nil {
+			groups = append(groups, StepGroup{BarrierEv: barrier})
+		}
 		return nil
 	}
 
@@ -114,11 +120,11 @@ func expandEventToSteps(ev *model.QueueEvent, meta *model.TableMeta) ([]ApplySte
 	if len(keyCols) == 0 {
 		switch ev.Op {
 		case model.OpInsert:
-			return []ApplyStep{{Kind: StepInsertKeyless, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table, NewCols: ev.NewCols, SourceEv: ev}}, nil
+			return []ApplyStep{{Kind: StepInsertKeyless, DB: ev.DB, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table, NewCols: ev.NewCols, SourceEv: ev}}, nil
 		case model.OpUpdate:
-			return []ApplyStep{{Kind: StepUpdateKeyless, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table, NewCols: ev.NewCols, OldCols: ev.OldCols, SourceEv: ev}}, nil
+			return []ApplyStep{{Kind: StepUpdateKeyless, DB: ev.DB, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table, NewCols: ev.NewCols, OldCols: ev.OldCols, SourceEv: ev}}, nil
 		case model.OpDelete:
-			return []ApplyStep{{Kind: StepDeleteKeyless, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table, OldCols: ev.OldCols, SourceEv: ev}}, nil
+			return []ApplyStep{{Kind: StepDeleteKeyless, DB: ev.DB, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table, OldCols: ev.OldCols, SourceEv: ev}}, nil
 		default:
 			return nil, fmt.Errorf("unexpected op %v in DML segment", ev.Op)
 		}
@@ -131,7 +137,7 @@ func expandEventToSteps(ev *model.QueueEvent, meta *model.TableMeta) ([]ApplySte
 			return nil, err
 		}
 		return []ApplyStep{{
-			Kind: StepUpsert, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
+			Kind: StepUpsert, DB: ev.DB, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
 			NewCols: ev.NewCols, KeyCols: keyCols, NewPK: pk, SourceEv: ev,
 		}}, nil
 	case model.OpDelete:
@@ -140,7 +146,7 @@ func expandEventToSteps(ev *model.QueueEvent, meta *model.TableMeta) ([]ApplySte
 			return nil, err
 		}
 		return []ApplyStep{{
-			Kind: StepDeleteKeyed, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
+			Kind: StepDeleteKeyed, DB: ev.DB, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
 			KeyCols: keyCols, OldPK: pk, SourceEv: ev,
 		}}, nil
 	case model.OpUpdate:
@@ -158,29 +164,29 @@ func expandEventToSteps(ev *model.QueueEvent, meta *model.TableMeta) ([]ApplySte
 		if model.CompareTypedPK(oldPK, newPK) != 0 {
 			if hasUnchanged {
 				return []ApplyStep{{
-					Kind: StepUpdatePKInPlace, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
+					Kind: StepUpdatePKInPlace, DB: ev.DB, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
 					NewCols: ev.NewCols, KeyCols: keyCols, OldPK: oldPK, NewPK: newPK, SourceEv: ev,
 				}}, nil
 			}
 			return []ApplyStep{
 				{
-					Kind: StepDeleteKeyed, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
+					Kind: StepDeleteKeyed, DB: ev.DB, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
 					KeyCols: keyCols, OldPK: oldPK, SourceEv: ev,
 				},
 				{
-					Kind: StepUpsert, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
+					Kind: StepUpsert, DB: ev.DB, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
 					NewCols: ev.NewCols, KeyCols: keyCols, NewPK: newPK, SourceEv: ev,
 				},
 			}, nil
 		}
 		if hasUnchanged {
 			return []ApplyStep{{
-				Kind: StepUpdatePartial, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
+				Kind: StepUpdatePartial, DB: ev.DB, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
 				NewCols: ev.NewCols, KeyCols: keyCols, NewPK: newPK, SourceEv: ev,
 			}}, nil
 		}
 		return []ApplyStep{{
-			Kind: StepUpsert, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
+			Kind: StepUpsert, DB: ev.DB, TableOID: ev.TableOID, SchemaVer: ev.SchemaVer, Schema: ev.Schema, Table: ev.Table,
 			NewCols: ev.NewCols, KeyCols: keyCols, NewPK: newPK, SourceEv: ev,
 		}}, nil
 	default:
@@ -252,26 +258,19 @@ func buildCoalescedSteps(events []*model.QueueEvent, lookup MetaLookup) ([]Apply
 				out = append(out, st)
 			case StepDeleteKeyed:
 				pkKey := encodePKKey(st.OldPK)
-				if prev, ok := acc.pending[pkKey]; ok && prev.Kind == StepUpdatePKInPlace {
-					flushTable(tblKey)
-				}
-				if _, ok := acc.pending[pkKey]; !ok {
-					acc.order = append(acc.order, pkKey)
-				}
+				acc.order = moveKeyToEnd(acc.order, pkKey)
 				copySt := st
 				acc.pending[pkKey] = &copySt
 			case StepUpsert:
 				pkKey := encodePKKey(st.NewPK)
-				if _, ok := acc.pending[pkKey]; !ok {
-					acc.order = append(acc.order, pkKey)
-				}
+				acc.order = moveKeyToEnd(acc.order, pkKey)
 				copySt := st
 				acc.pending[pkKey] = &copySt
 			case StepUpdatePartial:
 				pkKey := encodePKKey(st.NewPK)
 				prev, ok := acc.pending[pkKey]
 				if !ok {
-					acc.order = append(acc.order, pkKey)
+					acc.order = moveKeyToEnd(acc.order, pkKey)
 					copySt := st
 					acc.pending[pkKey] = &copySt
 					continue
@@ -281,12 +280,14 @@ func buildCoalescedSteps(events []*model.QueueEvent, lookup MetaLookup) ([]Apply
 				case StepUpsert:
 					prev.NewCols = MergeColsPreservingKnown(prev.NewCols, st.NewCols)
 					prev.SourceEv = st.SourceEv
+					acc.order = moveKeyToEnd(acc.order, pkKey)
 				case StepUpdatePartial:
 					prev.NewCols = MergeColsPreservingKnown(prev.NewCols, st.NewCols)
 					prev.SourceEv = st.SourceEv
 					if !HasUnchangedToast(prev.NewCols) {
 						prev.Kind = StepUpsert
 					}
+					acc.order = moveKeyToEnd(acc.order, pkKey)
 				default:
 					// Preceded by StepDeleteKeyed -> flush delete, then emit StepUpdatePartial.
 					flushTable(tblKey)
@@ -347,14 +348,29 @@ func ExtractTypedPK(meta *model.TableMeta, keyCols []string, cols []model.ColVal
 			return nil, fmt.Errorf("missing key column %q on %s.%s", k, meta.Schema, meta.Table)
 		}
 		cm, _ := meta.ColByName(k)
+		txtVal := string(cv.Data)
+		if cv.Binary {
+			txtVal = `\x` + hex.EncodeToString(cv.Data)
+		}
 		out[i] = model.TypedPKValue{
 			Col:     k,
 			PGOID:   cm.PGOID,
 			PGType:  cm.PGType,
-			TextVal: string(cv.Data),
+			TextVal: txtVal,
 		}
 	}
 	return out, nil
+}
+
+func moveKeyToEnd(order []string, key string) []string {
+	for i, existing := range order {
+		if existing == key {
+			copy(order[i:], order[i+1:])
+			order[len(order)-1] = key
+			return order
+		}
+	}
+	return append(order, key)
 }
 
 func encodePKKey(pk []model.TypedPKValue) string {
@@ -365,7 +381,9 @@ func encodePKKey(pk []model.TypedPKValue) string {
 		}
 		b.WriteString(p.Col)
 		b.WriteByte('=')
-		b.WriteString(strings.ReplaceAll(p.TextVal, "|", `\|`))
+		escaped := strings.ReplaceAll(p.TextVal, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, "|", `\|`)
+		b.WriteString(escaped)
 	}
 	return b.String()
 }

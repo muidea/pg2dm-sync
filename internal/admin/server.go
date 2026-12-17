@@ -4,16 +4,21 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/muidea/pg2dm-sync/internal/model"
 )
+
+const maxAdminBodyBytes int64 = 1 << 20
 
 // DatabaseStatusDTO describes a managed database's runtime status for GET /api/v1/databases.
 type DatabaseStatusDTO struct {
@@ -79,8 +84,12 @@ func NewServer(addr, token string, ctrl Controller, metrics *Metrics, logger *sl
 		logger:  logger,
 	}
 	s.httpSrv = &http.Server{
-		Addr:    addr,
-		Handler: s.Handler(),
+		Addr:              addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	return s
 }
@@ -169,7 +178,7 @@ func (s *Server) handleGetBackfill(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleThrottle(w http.ResponseWriter, r *http.Request) {
 	db := r.PathValue("db")
 	var req ThrottleRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeLimitedJSON(w, r, &req, false); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid body: %v", err))
 		return
 	}
@@ -204,7 +213,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleResyncDB(w http.ResponseWriter, r *http.Request) {
 	db := r.PathValue("db")
 	var req ConfirmRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Confirm {
+	if err := decodeLimitedJSON(w, r, &req, false); err != nil || !req.Confirm {
 		writeJSONError(w, http.StatusBadRequest, `high-risk resync requires {"confirm": true}`)
 		return
 	}
@@ -220,7 +229,7 @@ func (s *Server) handleResyncTable(w http.ResponseWriter, r *http.Request) {
 	db := r.PathValue("db")
 	tbl := r.PathValue("table")
 	var req ConfirmRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Confirm {
+	if err := decodeLimitedJSON(w, r, &req, false); err != nil || !req.Confirm {
 		writeJSONError(w, http.StatusBadRequest, `high-risk table resync requires {"confirm": true}`)
 		return
 	}
@@ -247,11 +256,9 @@ func (s *Server) handleListDLQ(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReplayDLQ(w http.ResponseWriter, r *http.Request) {
 	db := r.PathValue("db")
 	var req DLQKeysRequest
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
-		}
+	if err := decodeLimitedJSON(w, r, &req, true); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	n, err := s.ctrl.ReplayDLQ(r.Context(), db, req.Keys)
 	if err != nil {
@@ -265,11 +272,9 @@ func (s *Server) handleReplayDLQ(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteDLQ(w http.ResponseWriter, r *http.Request) {
 	db := r.PathValue("db")
 	var req DLQKeysRequest
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
-		}
+	if err := decodeLimitedJSON(w, r, &req, true); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	n, err := s.ctrl.DeleteDLQ(db, req.Keys)
 	if err != nil {
@@ -278,6 +283,21 @@ func (s *Server) handleDeleteDLQ(w http.ResponseWriter, r *http.Request) {
 	}
 	s.auditLog("delete_dlq", db, fmt.Sprintf("count=%d", n), r.RemoteAddr)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": n})
+}
+
+func decodeLimitedJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
+	if r.Body == nil {
+		if allowEmpty {
+			return nil
+		}
+		return io.EOF
+	}
+	limited := http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
+	err := json.NewDecoder(limited).Decode(dst)
+	if errors.Is(err, io.EOF) && allowEmpty {
+		return nil
+	}
+	return err
 }
 
 func (s *Server) auditLog(action, db, detail, remoteAddr string) {

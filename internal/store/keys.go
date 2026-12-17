@@ -27,6 +27,16 @@ func MetaPrefix() []byte {
 	return []byte(prefixMeta)
 }
 
+// ChunkSeqKey returns meta/{db}/chunk_seq for persisted monotonic watermark chunk IDs.
+func ChunkSeqKey(db string) []byte {
+	return []byte(prefixMeta + db + "/chunk_seq")
+}
+
+// RelMetaDBPrefix returns meta/{db}/rel/.
+func RelMetaDBPrefix(db string) []byte {
+	return []byte(prefixMeta + db + "/rel/")
+}
+
 // RelMetaKey returns meta/{db}/rel/{oid_be32}/{ver_be32}.
 func RelMetaKey(db string, oid, ver uint32) []byte {
 	p := prefixMeta + db + "/rel/"
@@ -73,6 +83,11 @@ func BFChunkTablePrefix(db, table string) []byte {
 	return []byte(prefixBFChunk + db + "/" + table + "/")
 }
 
+// BFChunkDBPrefix returns bf_chunk/{db}/.
+func BFChunkDBPrefix(db string) []byte {
+	return []byte(prefixBFChunk + db + "/")
+}
+
 // BFChunkKey returns bf_chunk/{db}/{table}/{chunk_id_be64}/{seq_be32}.
 func BFChunkKey(db, table string, chunkID uint64, seq uint32) []byte {
 	pfx := BFChunkPrefix(db, table, chunkID)
@@ -85,6 +100,16 @@ func BFChunkKey(db, table string, chunkID uint64, seq uint32) []byte {
 // QueueDBPrefix returns q/{db}/.
 func QueueDBPrefix(db string) []byte {
 	return []byte(prefixQueue + db + "/")
+}
+
+// QueueLSNPrefix returns q/{db}/{commit_lsn_be64}/.
+func QueueLSNPrefix(db string, commitLSN uint64) []byte {
+	pfx := QueueDBPrefix(db)
+	buf := make([]byte, len(pfx)+8+1)
+	copy(buf, pfx)
+	binary.BigEndian.PutUint64(buf[len(pfx):], commitLSN)
+	buf[len(pfx)+8] = '/'
+	return buf
 }
 
 // QueueKey returns q/{db}/{commit_lsn_be64}/{seq_be32}.

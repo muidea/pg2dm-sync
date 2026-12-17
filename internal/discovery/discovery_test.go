@@ -73,4 +73,10 @@ func TestFilterDatabasesAndVersionSQL(t *testing.T) {
 	if p13 := BuildCreatePublicationSQL("pub1", "for_all_tables", 130000); !strings.Contains(p13, "publish_via_partition_root = true") {
 		t.Fatalf("PG 13+ must enable publish_via_partition_root, got %s", p13)
 	}
+	if e12 := BuildCreatePublicationSQL("pub1", "explicit_tables", 120010); strings.Contains(e12, "FOR ALL TABLES") || strings.Contains(e12, "publish_via_partition_root") {
+		t.Fatalf("explicit_tables PG 12 unexpected SQL: %s", e12)
+	}
+	if e13 := BuildCreatePublicationSQL("pub1", "explicit_tables", 130000); strings.Contains(e13, "FOR ALL TABLES") || !strings.Contains(e13, "publish_via_partition_root = true") {
+		t.Fatalf("explicit_tables PG 13+ must enable publish_via_partition_root without FOR ALL TABLES: %s", e13)
+	}
 }

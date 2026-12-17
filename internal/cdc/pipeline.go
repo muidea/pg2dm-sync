@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,8 @@ type txBuffer struct {
 	spillSeq     uint32
 	signals      []SignalAction
 	hasHeartbeat bool
+	pendingMetas []*model.TableMeta
+	prevMetas    map[uint32]*model.TableMeta
 }
 
 type activeWindow struct {
@@ -51,8 +54,8 @@ type activeWindow struct {
 // TxAssembler decodes pgoutput WAL messages into Pebble with:
 //   - tri-state TOAST preservation
 //   - dual-threshold large transaction spilling (count + decoded bytes)
-//   - inline watermark barrier splicing at CLOSE_WINDOW without blocking other tables
-//   - versioned relation metadata + DDL queuing
+//   - per-table inline watermark barrier splicing at CLOSE_WINDOW without blocking other tables
+//   - atomic relation metadata + DDL queuing on commit
 //   - safe Keepalive FlushPosition gating
 type TxAssembler struct {
 	dbName        string
@@ -70,7 +73,7 @@ type TxAssembler struct {
 	activeTxs       map[uint32]*txBuffer
 	relations       map[uint32]*pglogrepl.RelationMessage
 	tableMetas      map[uint32]*model.TableMeta
-	win             *activeWindow
+	wins            map[string]*activeWindow
 	pendingFlushLSN uint64
 	nowFn           func() time.Time
 }
@@ -102,8 +105,38 @@ func NewTxAssembler(
 		activeTxs:     make(map[uint32]*txBuffer),
 		relations:     make(map[uint32]*pglogrepl.RelationMessage),
 		tableMetas:    make(map[uint32]*model.TableMeta),
+		wins:          make(map[string]*activeWindow),
 		nowFn:         time.Now,
 	}
+}
+
+// Reset clears in-flight transaction buffers and open watermark windows prior to stream reconnect.
+func (a *TxAssembler) Reset() {
+	a.mu.Lock()
+	var notifs []WindowNotification
+	for _, w := range a.wins {
+		notifs = append(notifs, WindowNotification{
+			Table:   w.table,
+			ChunkID: w.chunkID,
+			Spliced: false,
+			Reason:  "stream_reset",
+		})
+	}
+	for _, tx := range a.activeTxs {
+		for oid, prev := range tx.prevMetas {
+			if prev == nil {
+				delete(a.tableMetas, oid)
+			} else {
+				a.tableMetas[oid] = prev
+			}
+		}
+	}
+	a.inStream = false
+	a.currentXID = 0
+	a.activeTxs = make(map[uint32]*txBuffer)
+	a.wins = make(map[string]*activeWindow)
+	a.mu.Unlock()
+	a.notifyAll(notifs)
 }
 
 // ProcessWALData decodes raw pgoutput bytes and routes them through the transaction & watermark assembler.
@@ -131,13 +164,26 @@ func (a *TxAssembler) ProcessWALData(ctx context.Context, walStart uint64, walDa
 		a.inStream = false
 		a.mu.Unlock()
 	case *pglogrepl.StreamAbortMessageV2:
+		abortedTop := m.SubXid == 0 || m.SubXid == m.Xid
 		a.mu.Lock()
-		if m.SubXid == 0 || m.SubXid == m.Xid {
+		if abortedTop {
+			if tx := a.activeTxs[m.Xid]; tx != nil {
+				for oid, prev := range tx.prevMetas {
+					if prev == nil {
+						delete(a.tableMetas, oid)
+					} else {
+						a.tableMetas[oid] = prev
+					}
+				}
+			}
 			delete(a.activeTxs, m.Xid)
+			if a.currentXID == m.Xid {
+				a.currentXID = 0
+			}
 		}
 		a.mu.Unlock()
-		if m.SubXid == 0 || m.SubXid == m.Xid {
-			_, _ = a.store.RecoverQueueTail(a.dbName)
+		if abortedTop {
+			return a.store.DeleteTxTmp(a.dbName, m.Xid)
 		}
 	case *pglogrepl.RelationMessage:
 		return a.handleRelation(ctx, walStart, m)
@@ -232,9 +278,6 @@ func (a *TxAssembler) handleRelation(ctx context.Context, walLSN uint64, rel *pg
 		if err != nil {
 			return err
 		}
-		if err := a.store.SaveTableMeta(a.dbName, meta); err != nil {
-			return err
-		}
 		createSQL, _, err := ddl.BuildCreateTableSQL(meta, a.dmParams, a.cfg.TargetDM.StrictNotNull, a.cfg.TargetDM.IdentifierCase)
 		if err != nil {
 			return err
@@ -254,10 +297,17 @@ func (a *TxAssembler) handleRelation(ctx context.Context, walLSN uint64, rel *pg
 			},
 		}
 		a.mu.Lock()
+		defer a.mu.Unlock()
+		tx := a.currentTxLocked()
+		if tx.prevMetas == nil {
+			tx.prevMetas = make(map[uint32]*model.TableMeta)
+		}
+		if _, seen := tx.prevMetas[rel.RelationID]; !seen {
+			tx.prevMetas[rel.RelationID] = nil
+		}
 		a.tableMetas[rel.RelationID] = meta
-		a.addEventToTxLocked(ddlEv)
-		a.mu.Unlock()
-		return nil
+		tx.pendingMetas = append(tx.pendingMetas, meta)
+		return a.addEventToTxLocked(ddlEv)
 	}
 
 	// Compare existing TableMeta against incoming RelationMessage for online schema evolution (§4.3).
@@ -280,11 +330,17 @@ func (a *TxAssembler) handleRelation(ctx context.Context, walLSN uint64, rel *pg
 		}
 		return fmt.Errorf("blocked schema evolution: %s", diff.BlockReason)
 	}
-	if err := a.store.SaveTableMeta(a.dbName, newMeta); err != nil {
-		return err
-	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	tx := a.currentTxLocked()
+	if tx.prevMetas == nil {
+		tx.prevMetas = make(map[uint32]*model.TableMeta)
+	}
+	if _, seen := tx.prevMetas[rel.RelationID]; !seen {
+		tx.prevMetas[rel.RelationID] = existing
+	}
 	a.tableMetas[rel.RelationID] = newMeta
+	tx.pendingMetas = append(tx.pendingMetas, newMeta)
 	if len(diff.SQLs) > 0 {
 		ddlEv := &model.QueueEvent{
 			Op:        model.OpDDL,
@@ -300,9 +356,8 @@ func (a *TxAssembler) handleRelation(ctx context.Context, walLSN uint64, rel *pg
 				NewMeta: newMeta,
 			},
 		}
-		a.addEventToTxLocked(ddlEv)
+		return a.addEventToTxLocked(ddlEv)
 	}
-	a.mu.Unlock()
 	return nil
 }
 
@@ -406,7 +461,9 @@ func (a *TxAssembler) handleTruncate(_ uint64, m *pglogrepl.TruncateMessage) err
 			Schema:    rel.Namespace,
 			Table:     rel.RelationName,
 		}
-		a.addEventToTxLocked(ev)
+		if err := a.addEventToTxLocked(ev); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -436,14 +493,6 @@ func (a *TxAssembler) routeRowEvent(
 			a.mu.Lock()
 			tx := a.currentTxLocked()
 			tx.signals = append(tx.signals, *sig)
-			if sig.Type == "OPEN_WINDOW" && a.win == nil {
-				a.win = &activeWindow{
-					table:     sig.Table,
-					chunkID:   sig.ChunkID,
-					openLSN:   walLSN,
-					startedAt: a.nowFn(),
-				}
-			}
 			a.mu.Unlock()
 		}
 		return nil
@@ -514,19 +563,36 @@ func (a *TxAssembler) handleCommit(xid uint32, commitLSN, txEndLSN uint64, commi
 	if a.currentXID == xid {
 		a.currentXID = 0
 	}
-	if tx == nil {
-		// Empty/filtered transaction: still track confirmed_lsn safely if no window holds it back.
+	if txEndLSN > a.pendingFlushLSN {
 		a.pendingFlushLSN = txEndLSN
-		winOpen := a.win != nil
-		a.mu.Unlock()
+	}
+	notifications, abortedEvents := a.expireTimedOutWindowsLocked()
+
+	if tx == nil {
+		// Empty/filtered transaction: flush expired windows and track confirmed_lsn safely if no window remains open.
+		winOpen := len(a.wins) > 0
+		confirmLSN := uint64(0)
 		if !winOpen {
-			return a.store.AppendTxEvents(a.dbName, commitLSN, txEndLSN, nil)
+			confirmLSN = a.pendingFlushLSN
 		}
+		a.mu.Unlock()
+
+		if len(abortedEvents) > 0 {
+			if err := a.flushWindowEvents(abortedEvents); err != nil {
+				return err
+			}
+		}
+		if !winOpen && confirmLSN > 0 {
+			if err := a.store.AppendTxEventsWithMetas(a.dbName, commitLSN, confirmLSN, nil, nil); err != nil {
+				return err
+			}
+		}
+		a.notifyAll(notifications)
 		return nil
 	}
 
 	if a.logger != nil {
-		a.logger.Debug("tx commit", "db", a.dbName, "xid", xid, "commit_lsn", pglogrepl.LSN(commitLSN).String(), "events", len(tx.events), "signals", len(tx.signals), "win_open", a.win != nil)
+		a.logger.Debug("tx commit", "db", a.dbName, "xid", xid, "commit_lsn", pglogrepl.LSN(commitLSN).String(), "events", len(tx.events), "signals", len(tx.signals), "open_windows", len(a.wins))
 	}
 	for _, ev := range tx.events {
 		ev.CommitLSN = commitLSN
@@ -536,52 +602,61 @@ func (a *TxAssembler) handleCommit(xid uint32, commitLSN, txEndLSN uint64, commi
 
 	// Process spilled large transaction directly.
 	if tx.spilled {
-		// If a watermark window is active, abort window safely first so the spilled tx commits cleanly.
-		var notify *WindowNotification
-		if a.win != nil {
-			n := a.abortActiveWindowLocked("large_spilled_tx_during_window", 0)
-			notify = &n
+		// If watermark windows are active, abort them safely first so the spilled tx commits cleanly.
+		if len(a.wins) > 0 {
+			ns, evs := a.abortAllWindowsLocked("large_spilled_tx_during_window")
+			notifications = append(notifications, ns...)
+			abortedEvents = append(abortedEvents, evs...)
 		}
 		if err := a.flushSpillChunkLocked(tx); err != nil {
 			a.mu.Unlock()
 			return err
 		}
-		a.pendingFlushLSN = txEndLSN
+		metas := tx.pendingMetas
+		confirmLSN := a.pendingFlushLSN
 		a.mu.Unlock()
-		if notify != nil && a.onWinNotify != nil {
-			a.onWinNotify(*notify)
-		}
-		_, err := a.store.PromoteTxTmpToQueue(a.dbName, tx.xid, commitLSN, txEndLSN, 5000)
-		return err
-	}
 
-	// Check window signals and timeout.
-	var notifications []WindowNotification
-	if a.win != nil && !a.win.aborted && a.nowFn().Sub(a.win.startedAt) > a.cfg.Sync.WindowTimeout.Duration {
-		notifications = append(notifications, a.abortActiveWindowLocked("window_timeout", 0))
+		if len(abortedEvents) > 0 {
+			if err := a.flushWindowEvents(abortedEvents); err != nil {
+				return err
+			}
+		}
+		if _, err := a.store.PromoteTxTmpToQueueWithMetas(a.dbName, tx.xid, commitLSN, confirmLSN, 5000, metas); err != nil {
+			return err
+		}
+		a.notifyAll(notifications)
+		return nil
 	}
 
 	// Handle signal actions committed in this transaction.
+	var closeBarrier *model.QueueEvent
+	var closeWinEvents []*model.QueueEvent
+	var closeNotif *WindowNotification
 	for _, sig := range tx.signals {
 		switch sig.Type {
 		case "OPEN_WINDOW":
-			if a.win == nil {
-				a.win = &activeWindow{
-					table:     sig.Table,
-					chunkID:   sig.ChunkID,
-					openLSN:   commitLSN,
-					startedAt: a.nowFn(),
-				}
-			} else if a.win.chunkID == sig.ChunkID && a.win.openLSN == 0 {
-				a.win.openLSN = commitLSN
+			if prev, exists := a.wins[sig.Table]; exists {
+				n, evs := a.removeWindowLocked(prev.table, "superseded_by_new_open_window")
+				notifications = append(notifications, n)
+				abortedEvents = append(abortedEvents, evs...)
+			}
+			a.wins[sig.Table] = &activeWindow{
+				table:     sig.Table,
+				chunkID:   sig.ChunkID,
+				openLSN:   commitLSN,
+				startedAt: a.nowFn(),
 			}
 		case "ABORT_WINDOW":
-			if a.win != nil && a.win.chunkID == sig.ChunkID {
-				notifications = append(notifications, a.abortActiveWindowLocked("explicit_abort_signal", txEndLSN))
+			if w, ok := a.wins[sig.Table]; ok && w.chunkID == sig.ChunkID {
+				n, evs := a.removeWindowLocked(w.table, "explicit_abort_signal")
+				notifications = append(notifications, n)
+				abortedEvents = append(abortedEvents, evs...)
 			}
 		case "CLOSE_WINDOW":
-			if a.win != nil && !a.win.aborted && a.win.table == sig.Table && a.win.chunkID == sig.ChunkID {
-				barrier := &model.QueueEvent{
+			if w, ok := a.wins[sig.Table]; ok && !w.aborted && w.chunkID == sig.ChunkID {
+				delete(a.wins, sig.Table)
+				closeWinEvents = append(closeWinEvents, w.events...)
+				closeBarrier = &model.QueueEvent{
 					Op:                 model.OpBackfillChunkBarrier,
 					DB:                 a.dbName,
 					Schema:             splitSchema(sig.Table),
@@ -595,140 +670,215 @@ func (a *TxAssembler) handleCommit(xid uint32, commitLSN, txEndLSN uint64, commi
 						ChunkMaxPK: sig.ChunkMaxPK,
 					},
 				}
-				winEvents := a.win.events
-				a.win = nil
-				a.pendingFlushLSN = txEndLSN
-				otherEvents := tx.events
-				a.mu.Unlock()
-
-				if err := a.store.WriteWatermarkBarrierAndEvents(a.dbName, commitLSN, txEndLSN, barrier, winEvents); err != nil {
-					return err
-				}
-				if len(otherEvents) > 0 {
-					// Rare mixed tx: append remaining events right after.
-					if err := a.store.AppendTxEvents(a.dbName, commitLSN+1, txEndLSN, otherEvents); err != nil {
-						return err
-					}
-				}
-				if a.onWinNotify != nil {
-					a.onWinNotify(WindowNotification{Table: sig.Table, ChunkID: sig.ChunkID, Spliced: true})
-				}
-				return nil
+				cn := WindowNotification{Table: sig.Table, ChunkID: sig.ChunkID, Spliced: true}
+				closeNotif = &cn
 			}
 		}
 	}
 
-	// While a watermark window is active, hold back win.table events in win.events
-	// while writing other tables immediately WITHOUT advancing confirmed_lsn beyond open_lsn (§3.2).
-	if a.win != nil && !a.win.aborted {
-		var winEvents, otherEvents []*model.QueueEvent
-		abortNeeded := false
+	// While watermark windows are active, buffer matching table events per window
+	// while writing other tables immediately without advancing confirmed_lsn beyond min(open_lsn) (§3.2).
+	var otherEvents []*model.QueueEvent
+	if len(a.wins) > 0 {
 		for _, ev := range tx.events {
 			fq := ev.Schema + "." + ev.Table
-			if fq == a.win.table {
+			if w, ok := a.wins[fq]; ok && !w.aborted {
 				if ev.Op == model.OpTruncate || ev.Op == model.OpDDL {
-					abortNeeded = true
+					n, evs := a.removeWindowLocked(fq, "truncate_or_ddl_in_window")
+					notifications = append(notifications, n)
+					abortedEvents = append(abortedEvents, evs...)
+					otherEvents = append(otherEvents, ev)
+				} else {
+					w.events = append(w.events, ev)
 				}
-				winEvents = append(winEvents, ev)
 			} else {
 				otherEvents = append(otherEvents, ev)
 			}
 		}
-		if abortNeeded {
-			notifications = append(notifications, a.abortActiveWindowLocked("truncate_or_ddl_in_window", txEndLSN))
-			all := append(winEvents, otherEvents...)
-			a.pendingFlushLSN = txEndLSN
-			a.mu.Unlock()
-			if err := a.store.AppendTxEvents(a.dbName, commitLSN, txEndLSN, all); err != nil {
-				return err
-			}
-			for _, n := range notifications {
-				if a.onWinNotify != nil {
-					a.onWinNotify(n)
-				}
-			}
-			return nil
-		}
-
-		a.win.events = append(a.win.events, winEvents...)
-		a.pendingFlushLSN = txEndLSN
-		a.mu.Unlock()
-
-		if len(otherEvents) > 0 {
-			// Write other tables' events immediately, holding confirmed_lsn (txEndLSN=0) until CLOSE_WINDOW.
-			if err := a.store.AppendTxEvents(a.dbName, commitLSN, 0, otherEvents); err != nil {
-				return err
-			}
-		}
-		return nil
+	} else {
+		otherEvents = tx.events
 	}
 
-	// Normal commit path (no active window).
-	events := tx.events
-	a.pendingFlushLSN = txEndLSN
+	stillOpen := len(a.wins) > 0
+	var confirmLSN uint64
+	if !stillOpen {
+		confirmLSN = a.pendingFlushLSN
+	}
+	metas := tx.pendingMetas
+	hasHB := tx.hasHeartbeat
+	sigCount := len(tx.signals)
 	a.mu.Unlock()
 
-	if len(events) > 0 || tx.hasHeartbeat || len(tx.signals) > 0 || len(notifications) > 0 {
-		if err := a.store.AppendTxEvents(a.dbName, commitLSN, txEndLSN, events); err != nil {
+	if len(abortedEvents) > 0 {
+		if err := a.flushWindowEvents(abortedEvents); err != nil {
 			return err
 		}
 	}
-	for _, n := range notifications {
-		if a.onWinNotify != nil {
-			a.onWinNotify(n)
+
+	if closeBarrier != nil {
+		barrierConfirm := confirmLSN
+		var barrierMetas []*model.TableMeta
+		if len(otherEvents) > 0 {
+			barrierConfirm = 0
+		} else {
+			barrierMetas = metas
+		}
+		if err := a.store.WriteWatermarkBarrierAndEventsWithMetas(a.dbName, commitLSN, barrierConfirm, closeBarrier, closeWinEvents, barrierMetas); err != nil {
+			return err
+		}
+		if len(otherEvents) > 0 {
+			if err := a.store.AppendTxEventsWithMetas(a.dbName, commitLSN+1, confirmLSN, otherEvents, metas); err != nil {
+				return err
+			}
+		}
+		if closeNotif != nil && a.onWinNotify != nil {
+			a.onWinNotify(*closeNotif)
+		}
+		a.notifyAll(notifications)
+		return nil
+	}
+
+	if len(otherEvents) > 0 {
+		if err := a.store.AppendTxEventsWithMetas(a.dbName, commitLSN, confirmLSN, otherEvents, metas); err != nil {
+			return err
+		}
+	} else if len(metas) > 0 || (!stillOpen && confirmLSN > 0 && (len(abortedEvents) > 0 || hasHB || sigCount > 0 || len(notifications) > 0)) {
+		if err := a.store.AppendTxEventsWithMetas(a.dbName, commitLSN, confirmLSN, nil, metas); err != nil {
+			return err
 		}
 	}
+
+	a.notifyAll(notifications)
 	return nil
 }
 
-func (a *TxAssembler) abortActiveWindowLocked(reason string, txEndLSN uint64) WindowNotification {
-	w := a.win
-	a.win = nil
-	n := WindowNotification{
+func (a *TxAssembler) removeWindowLocked(table, reason string) (WindowNotification, []*model.QueueEvent) {
+	w := a.wins[table]
+	delete(a.wins, table)
+	return WindowNotification{
 		Table:   w.table,
 		ChunkID: w.chunkID,
 		Spliced: false,
 		Reason:  reason,
+	}, w.events
+}
+
+func (a *TxAssembler) abortAllWindowsLocked(reason string) ([]WindowNotification, []*model.QueueEvent) {
+	tables := make([]string, 0, len(a.wins))
+	for tbl := range a.wins {
+		tables = append(tables, tbl)
 	}
-	// Group buffered window events by original CommitLSN and persist immediately.
-	if len(w.events) > 0 {
-		var batch []*model.QueueEvent
-		var curLSN uint64
-		for _, ev := range w.events {
-			if len(batch) > 0 && ev.CommitLSN != curLSN {
-				_ = a.store.AppendTxEvents(a.dbName, curLSN, batch[0].TxEndLSN, batch)
-				batch = nil
+	sort.Strings(tables)
+	var notifs []WindowNotification
+	var events []*model.QueueEvent
+	for _, tbl := range tables {
+		n, evs := a.removeWindowLocked(tbl, reason)
+		notifs = append(notifs, n)
+		events = append(events, evs...)
+	}
+	return notifs, events
+}
+
+func (a *TxAssembler) expireTimedOutWindowsLocked() ([]WindowNotification, []*model.QueueEvent) {
+	timeout := a.cfg.Sync.WindowTimeout.Duration
+	if timeout <= 0 || len(a.wins) == 0 {
+		return nil, nil
+	}
+	now := a.nowFn()
+	var expired []string
+	for tbl, w := range a.wins {
+		if !w.aborted && now.Sub(w.startedAt) > timeout {
+			expired = append(expired, tbl)
+		}
+	}
+	if len(expired) == 0 {
+		return nil, nil
+	}
+	sort.Strings(expired)
+	var notifs []WindowNotification
+	var events []*model.QueueEvent
+	for _, tbl := range expired {
+		n, evs := a.removeWindowLocked(tbl, "window_timeout")
+		notifs = append(notifs, n)
+		events = append(events, evs...)
+	}
+	return notifs, events
+}
+
+// flushWindowEvents persists buffered events of aborted windows grouped by original CommitLSN
+// without advancing ConfirmedLSN (txEndLSN=0), preserving sequential non-overwriting queue keys.
+func (a *TxAssembler) flushWindowEvents(events []*model.QueueEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	sort.SliceStable(events, func(i, j int) bool {
+		return events[i].CommitLSN < events[j].CommitLSN
+	})
+	var batch []*model.QueueEvent
+	var curLSN uint64
+	for _, ev := range events {
+		if len(batch) > 0 && ev.CommitLSN != curLSN {
+			if err := a.store.AppendTxEventsWithMetas(a.dbName, curLSN, 0, batch, nil); err != nil {
+				return err
 			}
-			curLSN = ev.CommitLSN
-			batch = append(batch, ev)
+			batch = nil
 		}
-		if len(batch) > 0 {
-			_ = a.store.AppendTxEvents(a.dbName, curLSN, batch[0].TxEndLSN, batch)
-		}
+		curLSN = ev.CommitLSN
+		batch = append(batch, ev)
 	}
-	if txEndLSN > 0 {
-		_ = a.store.AppendTxEvents(a.dbName, txEndLSN, txEndLSN, nil)
+	if len(batch) > 0 {
+		return a.store.AppendTxEventsWithMetas(a.dbName, curLSN, 0, batch, nil)
 	}
-	return n
+	return nil
+}
+
+func (a *TxAssembler) notifyAll(notifs []WindowNotification) {
+	if a.onWinNotify == nil {
+		return
+	}
+	for _, n := range notifs {
+		a.onWinNotify(n)
+	}
 }
 
 // SafeFlushLSN computes the safe FlushPosition to report on Keepalive (§2.3 / §3.3).
-// When any active transaction or unclosed watermark window exists, ServerWALEnd is NOT acked.
+// It also sweeps timed-out windows on idle streams so ConfirmedLSN cannot stay stuck indefinitely.
 func (a *TxAssembler) SafeFlushLSN(serverWALEnd uint64) uint64 {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	expiredNotifs, expiredEvents := a.expireTimedOutWindowsLocked()
+	hasActive := len(a.activeTxs) > 0 || len(a.wins) > 0
+	pending := a.pendingFlushLSN
+	a.mu.Unlock()
+
+	if len(expiredEvents) > 0 {
+		if err := a.flushWindowEvents(expiredEvents); err != nil {
+			a.notifyAll(expiredNotifs)
+			st, _ := a.store.GetDBState(a.dbName)
+			if st != nil {
+				return st.ConfirmedLSN
+			}
+			return 0
+		}
+	}
+	a.notifyAll(expiredNotifs)
 
 	st, err := a.store.GetDBState(a.dbName)
 	var confirmed uint64
 	if err == nil && st != nil {
 		confirmed = st.ConfirmedLSN
 	}
-	if len(a.activeTxs) > 0 || a.win != nil {
+	if hasActive {
 		return confirmed
 	}
-	if serverWALEnd > confirmed {
-		_ = a.store.AppendTxEvents(a.dbName, serverWALEnd, serverWALEnd, nil)
-		return serverWALEnd
+	target := serverWALEnd
+	if pending > target {
+		target = pending
+	}
+	if target > confirmed {
+		if err := a.store.AppendTxEventsWithMetas(a.dbName, target, target, nil, nil); err != nil {
+			return confirmed
+		}
+		return target
 	}
 	return confirmed
 }

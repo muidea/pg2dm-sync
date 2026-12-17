@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +41,7 @@ type PebbleStore struct {
 	db                  *pebble.DB
 	cfg                 config.StorageConfig
 	mu                  sync.RWMutex
+	dbStateLocks        map[string]*sync.Mutex
 	logicalBytes        map[string]int64
 	deletedSinceCompact atomic.Int64
 	compactionsTotal    atomic.Int64
@@ -75,6 +77,7 @@ func Open(cfg config.StorageConfig) (*PebbleStore, error) {
 	s := &PebbleStore{
 		db:           db,
 		cfg:          cfg,
+		dbStateLocks: make(map[string]*sync.Mutex),
 		logicalBytes: make(map[string]int64),
 	}
 	if err := s.rebuildLogicalQueueSizes(); err != nil {
@@ -153,6 +156,22 @@ func (s *PebbleStore) setLogicalBytes(dbName string, val int64) {
 	s.logicalBytes[dbName] = val
 }
 
+// dbLock returns the per-database mutex serializing DBState and queue-tail updates.
+// Lock order: dbLock -> s.mu (never acquire dbLock while holding s.mu, and invoke callbacks outside dbLock).
+func (s *PebbleStore) dbLock(dbName string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dbStateLocks == nil {
+		s.dbStateLocks = make(map[string]*sync.Mutex)
+	}
+	lk, ok := s.dbStateLocks[dbName]
+	if !ok {
+		lk = &sync.Mutex{}
+		s.dbStateLocks[dbName] = lk
+	}
+	return lk
+}
+
 // GetDBState reads meta/{db}/state; returns (nil, nil) if not found.
 func (s *PebbleStore) GetDBState(dbName string) (*model.DBState, error) {
 	val, closer, err := s.db.Get(DBStateKey(dbName))
@@ -176,6 +195,10 @@ func (s *PebbleStore) SaveDBState(st *model.DBState) error {
 	if st == nil {
 		return fmt.Errorf("nil DBState")
 	}
+	lk := s.dbLock(st.DB)
+	lk.Lock()
+	defer lk.Unlock()
+
 	copySt := *st
 	copySt.UpdatedAt = time.Now().UTC()
 	raw, err := json.Marshal(&copySt)
@@ -183,6 +206,115 @@ func (s *PebbleStore) SaveDBState(st *model.DBState) error {
 		return fmt.Errorf("marshal db state %s: %w", st.DB, err)
 	}
 	return s.db.Set(DBStateKey(st.DB), raw, pebble.Sync)
+}
+
+// UpdateDBState atomically reads, mutates, and persists meta/{db}/state without losing ConfirmedLSN/AppliedLSN updates.
+func (s *PebbleStore) UpdateDBState(dbName string, fn func(st *model.DBState)) (*model.DBState, error) {
+	lk := s.dbLock(dbName)
+	lk.Lock()
+	defer lk.Unlock()
+
+	st, err := s.GetDBState(dbName)
+	if err != nil {
+		return nil, err
+	}
+	if st == nil {
+		st = &model.DBState{DB: dbName, Status: model.StateNew}
+	}
+	if fn != nil {
+		fn(st)
+	}
+	st.DB = dbName
+	st.UpdatedAt = time.Now().UTC()
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return nil, fmt.Errorf("marshal db state %s: %w", dbName, err)
+	}
+	if err := s.db.Set(DBStateKey(dbName), raw, pebble.Sync); err != nil {
+		return nil, err
+	}
+	copySt := *st
+	return &copySt, nil
+}
+
+// NextChunkID allocates and persists a strictly monotonic per-DB watermark chunk ID across restarts.
+func (s *PebbleStore) NextChunkID(dbName string) (uint64, error) {
+	lk := s.dbLock(dbName)
+	lk.Lock()
+	defer lk.Unlock()
+
+	var cur uint64
+	k := ChunkSeqKey(dbName)
+	val, closer, err := s.db.Get(k)
+	if err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		return 0, fmt.Errorf("get chunk seq %s: %w", dbName, err)
+	}
+	if err == nil {
+		if len(val) == 8 {
+			cur = binary.BigEndian.Uint64(val)
+		}
+		closer.Close()
+	}
+	next := cur + 1
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], next)
+	if err := s.db.Set(k, buf[:], pebble.Sync); err != nil {
+		return 0, fmt.Errorf("save chunk seq %s: %w", dbName, err)
+	}
+	return next, nil
+}
+
+// DeleteTxTmp deletes spilled temporary records belonging strictly to xid.
+func (s *PebbleStore) DeleteTxTmp(dbName string, xid uint32) error {
+	pfx := TxTmpXIDPrefix(dbName, xid)
+	batch := s.db.NewBatch()
+	defer batch.Close()
+	if err := batch.DeleteRange(pfx, PrefixUpperBound(pfx), nil); err != nil {
+		return err
+	}
+	return batch.Commit(pebble.Sync)
+}
+
+// ResetDBData clears queued WAL, spilled txs, backfill chunks, backfill progress, and cached TableMetas
+// for dbName while resetting DBState to NEW (and keeping monotonic chunk_seq intact).
+func (s *PebbleStore) ResetDBData(dbName, slotName string) error {
+	lk := s.dbLock(dbName)
+	lk.Lock()
+	defer lk.Unlock()
+
+	batch := s.db.NewBatch()
+	defer batch.Close()
+
+	for _, pfx := range [][]byte{
+		QueueDBPrefix(dbName),
+		TxTmpDBPrefix(dbName),
+		BFChunkDBPrefix(dbName),
+		BackfillStateDBPrefix(dbName),
+		RelMetaDBPrefix(dbName),
+	} {
+		if err := batch.DeleteRange(pfx, PrefixUpperBound(pfx), nil); err != nil {
+			return err
+		}
+	}
+
+	st := &model.DBState{
+		DB:        dbName,
+		Status:    model.StateNew,
+		SlotName:  slotName,
+		UpdatedAt: time.Now().UTC(),
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	if err := batch.Set(DBStateKey(dbName), raw, nil); err != nil {
+		return err
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return err
+	}
+	s.setLogicalBytes(dbName, 0)
+	return nil
 }
 
 // ListDBStates returns all persisted database states.
@@ -199,7 +331,12 @@ func (s *PebbleStore) ListDBStates() ([]model.DBState, error) {
 
 	var out []model.DBState
 	for it.First(); it.Valid(); it.Next() {
-		if !bytes.HasSuffix(it.Key(), []byte("/state")) {
+		rest := bytes.TrimPrefix(it.Key(), pfx)
+		if !bytes.HasSuffix(rest, []byte("/state")) {
+			continue
+		}
+		dbPart := bytes.TrimSuffix(rest, []byte("/state"))
+		if len(dbPart) == 0 || bytes.ContainsRune(dbPart, '/') {
 			continue
 		}
 		val, err := it.ValueAndErr()
@@ -276,6 +413,10 @@ func (s *PebbleStore) SaveBackfillState(dbName string, st *model.BackfillTableSt
 	if st == nil {
 		return fmt.Errorf("nil BackfillTableState")
 	}
+	lk := s.dbLock(dbName)
+	lk.Lock()
+	defer lk.Unlock()
+
 	copySt := *st
 	copySt.UpdatedAt = time.Now().UTC()
 	raw, err := json.Marshal(&copySt)
@@ -283,6 +424,27 @@ func (s *PebbleStore) SaveBackfillState(dbName string, st *model.BackfillTableSt
 		return err
 	}
 	return s.db.Set(BackfillStateKey(dbName, st.Table), raw, pebble.Sync)
+}
+
+// UpdateBackfillState atomically reads, modifies, and saves per-table backfill state if present.
+func (s *PebbleStore) UpdateBackfillState(dbName, table string, fn func(st *model.BackfillTableState)) error {
+	lk := s.dbLock(dbName)
+	lk.Lock()
+	defer lk.Unlock()
+
+	st, err := s.GetBackfillState(dbName, table)
+	if err != nil || st == nil {
+		return err
+	}
+	if fn != nil {
+		fn(st)
+	}
+	st.UpdatedAt = time.Now().UTC()
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return s.db.Set(BackfillStateKey(dbName, table), raw, pebble.Sync)
 }
 
 // GetBackfillState reads per-table backfill state; returns (nil, nil) if not found.
@@ -396,24 +558,146 @@ func (s *PebbleStore) ClearTableBackfillChunks(dbName, table string) error {
 	return batch.Commit(pebble.Sync)
 }
 
+func (s *PebbleStore) nextSeqForLSNLocked(dbName string, commitLSN uint64) (uint32, error) {
+	pfx := QueueLSNPrefix(dbName, commitLSN)
+	it, err := s.db.NewIter(&pebble.IterOptions{
+		LowerBound: pfx,
+		UpperBound: PrefixUpperBound(pfx),
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer it.Close()
+
+	if !it.Last() {
+		return 1, it.Error()
+	}
+	_, maxSeq, err := ParseQueueKey(dbName, it.Key())
+	if err != nil {
+		return 0, err
+	}
+	return maxSeq + 1, nil
+}
+
+// stageTableMetas writes versioned TableMeta records into the atomic WAL/queue batch.
+func stageTableMetas(batch *pebble.Batch, dbName string, metas []*model.TableMeta) error {
+	for _, m := range metas {
+		if m == nil {
+			continue
+		}
+		raw, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		if err := batch.Set(RelMetaKey(dbName, m.TableOID, m.SchemaVer), raw, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AppendTxEvents atomically writes a committed transaction's events and advances confirmed_lsn.
 func (s *PebbleStore) AppendTxEvents(dbName string, commitLSN, txEndLSN uint64, events []*model.QueueEvent) error {
+	return s.AppendTxEventsWithMetas(dbName, commitLSN, txEndLSN, events, nil)
+}
+
+// AppendTxEventsWithMetas atomically writes committed events, optional TableMetas, and advances confirmed_lsn.
+// Existing keys at commitLSN are never overwritten (sequences append after max existing seq).
+func (s *PebbleStore) AppendTxEventsWithMetas(
+	dbName string,
+	commitLSN, txEndLSN uint64,
+	events []*model.QueueEvent,
+	metas []*model.TableMeta,
+) error {
+	lk := s.dbLock(dbName)
+	lk.Lock()
+	defer lk.Unlock()
+
 	batch := s.db.NewBatch()
 	defer batch.Close()
 
+	var added int64
+	if len(events) > 0 {
+		startSeq, err := s.nextSeqForLSNLocked(dbName, commitLSN)
+		if err != nil {
+			return err
+		}
+		for i, ev := range events {
+			wire, err := model.MarshalQueueEvent(ev)
+			if err != nil {
+				return err
+			}
+			k := QueueKey(dbName, commitLSN, startSeq+uint32(i))
+			if err := batch.Set(k, wire, nil); err != nil {
+				return err
+			}
+			added += int64(len(k) + len(wire))
+		}
+	}
+	if err := stageTableMetas(batch, dbName, metas); err != nil {
+		return err
+	}
+	if err := s.stageConfirmedLSN(batch, dbName, txEndLSN); err != nil {
+		return err
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return err
+	}
+	if added > 0 {
+		s.addLogicalBytes(dbName, added)
+	}
+	return nil
+}
+
+// EnqueueReplayEvents safely re-enqueues DLQ events without overwriting existing queue keys.
+func (s *PebbleStore) EnqueueReplayEvents(dbName string, events []*model.QueueEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	lk := s.dbLock(dbName)
+	lk.Lock()
+	defer lk.Unlock()
+
+	st, err := s.GetDBState(dbName)
+	if err != nil {
+		return err
+	}
+	targetLSN := uint64(1)
+	var advanceConfirm uint64
+	if st != nil {
+		switch {
+		case st.AppliedLSN > 0 && (st.ConfirmedLSN == 0 || st.AppliedLSN <= st.ConfirmedLSN):
+			targetLSN = st.AppliedLSN
+		case st.ConfirmedLSN > 0:
+			targetLSN = st.ConfirmedLSN
+		}
+		if st.ConfirmedLSN < targetLSN {
+			advanceConfirm = targetLSN
+		}
+	} else {
+		advanceConfirm = targetLSN
+	}
+
+	startSeq, err := s.nextSeqForLSNLocked(dbName, targetLSN)
+	if err != nil {
+		return err
+	}
+
+	batch := s.db.NewBatch()
+	defer batch.Close()
 	var added int64
 	for i, ev := range events {
 		wire, err := model.MarshalQueueEvent(ev)
 		if err != nil {
 			return err
 		}
-		k := QueueKey(dbName, commitLSN, uint32(i+1))
+		k := QueueKey(dbName, targetLSN, startSeq+uint32(i))
 		if err := batch.Set(k, wire, nil); err != nil {
 			return err
 		}
 		added += int64(len(k) + len(wire))
 	}
-	if err := s.stageConfirmedLSN(batch, dbName, txEndLSN); err != nil {
+	if err := s.stageConfirmedLSN(batch, dbName, advanceConfirm); err != nil {
 		return err
 	}
 	if err := batch.Commit(pebble.Sync); err != nil {
@@ -433,18 +717,45 @@ func (s *PebbleStore) WriteWatermarkBarrierAndEvents(
 	barrier *model.QueueEvent,
 	windowEvents []*model.QueueEvent,
 ) error {
+	return s.WriteWatermarkBarrierAndEventsWithMetas(dbName, closeLSN, closeTxEndLSN, barrier, windowEvents, nil)
+}
+
+// WriteWatermarkBarrierAndEventsWithMetas atomically injects barrier + windowEvents + optional TableMetas
+// and advances confirmed_lsn to closeTxEndLSN.
+func (s *PebbleStore) WriteWatermarkBarrierAndEventsWithMetas(
+	dbName string,
+	closeLSN, closeTxEndLSN uint64,
+	barrier *model.QueueEvent,
+	windowEvents []*model.QueueEvent,
+	metas []*model.TableMeta,
+) error {
 	if barrier == nil {
 		return fmt.Errorf("nil barrier event")
 	}
+	lk := s.dbLock(dbName)
+	lk.Lock()
+	defer lk.Unlock()
+
 	batch := s.db.NewBatch()
 	defer batch.Close()
+
+	nextExisting, err := s.nextSeqForLSNLocked(dbName, closeLSN)
+	if err != nil {
+		return err
+	}
+	barrierSeq := uint32(0)
+	winStartSeq := uint32(1)
+	if nextExisting > 1 {
+		barrierSeq = nextExisting
+		winStartSeq = nextExisting + 1
+	}
 
 	var added int64
 	bWire, err := model.MarshalQueueEvent(barrier)
 	if err != nil {
 		return err
 	}
-	bKey := QueueKey(dbName, closeLSN, 0)
+	bKey := QueueKey(dbName, closeLSN, barrierSeq)
 	if err := batch.Set(bKey, bWire, nil); err != nil {
 		return err
 	}
@@ -455,11 +766,14 @@ func (s *PebbleStore) WriteWatermarkBarrierAndEvents(
 		if err != nil {
 			return err
 		}
-		k := QueueKey(dbName, closeLSN, uint32(i+1))
+		k := QueueKey(dbName, closeLSN, winStartSeq+uint32(i))
 		if err := batch.Set(k, wire, nil); err != nil {
 			return err
 		}
 		added += int64(len(k) + len(wire))
+	}
+	if err := stageTableMetas(batch, dbName, metas); err != nil {
+		return err
 	}
 	if err := s.stageConfirmedLSN(batch, dbName, closeTxEndLSN); err != nil {
 		return err
@@ -491,9 +805,28 @@ func (s *PebbleStore) AppendTxTmpBatch(dbName string, xid uint32, startSeq uint3
 // PromoteTxTmpToQueue moves spilled events from tx_tmp to q/{db}/{commitLSN}/ in batches,
 // advancing confirmed_lsn and deleting tx_tmp atomically only in the final batch (§3.3).
 func (s *PebbleStore) PromoteTxTmpToQueue(dbName string, xid uint32, commitLSN, txEndLSN uint64, batchSize int) (int, error) {
+	return s.PromoteTxTmpToQueueWithMetas(dbName, xid, commitLSN, txEndLSN, batchSize, nil)
+}
+
+// PromoteTxTmpToQueueWithMetas promotes spilled events alongside optional TableMeta snapshots.
+func (s *PebbleStore) PromoteTxTmpToQueueWithMetas(
+	dbName string,
+	xid uint32,
+	commitLSN, txEndLSN uint64,
+	batchSize int,
+	metas []*model.TableMeta,
+) (int, error) {
 	if batchSize <= 0 {
 		batchSize = 5000
 	}
+	lk := s.dbLock(dbName)
+	lk.Lock()
+	startSeq, err := s.nextSeqForLSNLocked(dbName, commitLSN)
+	lk.Unlock()
+	if err != nil {
+		return 0, err
+	}
+
 	pfx := TxTmpXIDPrefix(dbName, xid)
 	it, err := s.db.NewIter(&pebble.IterOptions{
 		LowerBound: pfx,
@@ -505,7 +838,7 @@ func (s *PebbleStore) PromoteTxTmpToQueue(dbName string, xid uint32, commitLSN, 
 	defer it.Close()
 
 	var total int
-	var seq uint32
+	seq := startSeq - 1
 	for valid := it.First(); valid; {
 		batch := s.db.NewBatch()
 		var batchAdded int64
@@ -529,30 +862,53 @@ func (s *PebbleStore) PromoteTxTmpToQueue(dbName string, xid uint32, commitLSN, 
 		}
 		isFinal := !valid
 		if isFinal {
+			lk.Lock()
 			if err := batch.DeleteRange(pfx, PrefixUpperBound(pfx), nil); err != nil {
+				lk.Unlock()
+				batch.Close()
+				return total, err
+			}
+			if err := stageTableMetas(batch, dbName, metas); err != nil {
+				lk.Unlock()
 				batch.Close()
 				return total, err
 			}
 			if err := s.stageConfirmedLSN(batch, dbName, txEndLSN); err != nil {
+				lk.Unlock()
 				batch.Close()
 				return total, err
 			}
-		}
-		if err := batch.Commit(pebble.Sync); err != nil {
+			err := batch.Commit(pebble.Sync)
+			if err == nil {
+				s.addLogicalBytes(dbName, batchAdded)
+			}
+			lk.Unlock()
 			batch.Close()
-			return total, err
+			if err != nil {
+				return total, err
+			}
+		} else {
+			if err := batch.Commit(pebble.Sync); err != nil {
+				batch.Close()
+				return total, err
+			}
+			batch.Close()
+			s.addLogicalBytes(dbName, batchAdded)
 		}
-		batch.Close()
-		s.addLogicalBytes(dbName, batchAdded)
 	}
 	if err := it.Error(); err != nil {
 		return total, err
 	}
 	if total == 0 {
-		// Empty spilled tx edge case: still clean prefix and advance confirmed_lsn.
+		// Empty spilled tx edge case: still clean prefix, persist metas, and advance confirmed_lsn.
+		lk.Lock()
+		defer lk.Unlock()
 		batch := s.db.NewBatch()
 		defer batch.Close()
 		if err := batch.DeleteRange(pfx, PrefixUpperBound(pfx), nil); err != nil {
+			return 0, err
+		}
+		if err := stageTableMetas(batch, dbName, metas); err != nil {
 			return 0, err
 		}
 		if err := s.stageConfirmedLSN(batch, dbName, txEndLSN); err != nil {
@@ -567,6 +923,10 @@ func (s *PebbleStore) PromoteTxTmpToQueue(dbName string, xid uint32, commitLSN, 
 
 // RecoverQueueTail cleans partial unconfirmed tail records (lsn > confirmed_lsn) and tx_tmp (§3.3).
 func (s *PebbleStore) RecoverQueueTail(dbName string) (int, error) {
+	lk := s.dbLock(dbName)
+	lk.Lock()
+	defer lk.Unlock()
+
 	st, err := s.GetDBState(dbName)
 	if err != nil {
 		return 0, err
@@ -686,20 +1046,27 @@ func (s *PebbleStore) AckQueueRange(
 	droppedBytes int64,
 	bfAck *BackfillAckUpdate,
 ) error {
-	batch := s.db.NewBatch()
-	defer batch.Close()
+	lk := s.dbLock(dbName)
+	lk.Lock()
 
+	batch := s.db.NewBatch()
 	if len(firstKey) > 0 && len(lastKey) > 0 {
 		if err := batch.DeleteRange(firstKey, NextKey(lastKey), nil); err != nil {
+			batch.Close()
+			lk.Unlock()
 			return err
 		}
 	}
 	if err := s.stageAppliedLSN(batch, dbName, appliedLSN); err != nil {
+		batch.Close()
+		lk.Unlock()
 		return err
 	}
 	if bfAck != nil {
 		bfPfx := BFChunkPrefix(dbName, bfAck.Table, bfAck.ChunkID)
 		if err := batch.DeleteRange(bfPfx, PrefixUpperBound(bfPfx), nil); err != nil {
+			batch.Close()
+			lk.Unlock()
 			return err
 		}
 		if bfAck.State != nil {
@@ -707,19 +1074,28 @@ func (s *PebbleStore) AckQueueRange(
 			copySt.UpdatedAt = time.Now().UTC()
 			raw, err := json.Marshal(&copySt)
 			if err != nil {
+				batch.Close()
+				lk.Unlock()
 				return err
 			}
 			if err := batch.Set(BackfillStateKey(dbName, bfAck.Table), raw, nil); err != nil {
+				batch.Close()
+				lk.Unlock()
 				return err
 			}
 		}
 	}
-	if err := batch.Commit(pebble.Sync); err != nil {
+	err := batch.Commit(pebble.Sync)
+	if err == nil && droppedBytes > 0 {
+		s.addLogicalBytes(dbName, -droppedBytes)
+	}
+	batch.Close()
+	lk.Unlock()
+	if err != nil {
 		return err
 	}
 
 	if droppedBytes > 0 {
-		s.addLogicalBytes(dbName, -droppedBytes)
 		totalDel := s.deletedSinceCompact.Add(droppedBytes)
 		thresh := s.cfg.CompactDeleteThresholdMB << 20
 		if thresh > 0 && totalDel >= thresh {

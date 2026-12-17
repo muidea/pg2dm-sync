@@ -89,6 +89,9 @@ type TargetDMConfig struct {
 	User              string   `yaml:"user"`
 	Password          string   `yaml:"password"`
 	SSLMode           string   `yaml:"ssl_mode"`
+	SSLFilesPath      string   `yaml:"ssl_files_path"`
+	SSLCertPath       string   `yaml:"ssl_cert_path"`
+	SSLKeyPath        string   `yaml:"ssl_key_path"`
 	ConnectTimeout    Duration `yaml:"connect_timeout"`
 	ReadTimeout       Duration `yaml:"read_timeout"`
 	LOBMode           int      `yaml:"lob_mode"`
@@ -260,6 +263,9 @@ func expandConfigEnv(cfg *Config) {
 	cfg.TargetDM.Host = expandBracedEnv(cfg.TargetDM.Host)
 	cfg.TargetDM.User = expandBracedEnv(cfg.TargetDM.User)
 	cfg.TargetDM.Password = expandBracedEnv(cfg.TargetDM.Password)
+	cfg.TargetDM.SSLFilesPath = expandBracedEnv(cfg.TargetDM.SSLFilesPath)
+	cfg.TargetDM.SSLCertPath = expandBracedEnv(cfg.TargetDM.SSLCertPath)
+	cfg.TargetDM.SSLKeyPath = expandBracedEnv(cfg.TargetDM.SSLKeyPath)
 	cfg.Storage.DataDir = expandBracedEnv(cfg.Storage.DataDir)
 }
 

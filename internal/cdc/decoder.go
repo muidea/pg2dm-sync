@@ -34,20 +34,26 @@ func DecodeTupleCols(rel *pglogrepl.RelationMessage, meta *model.TableMeta, tupl
 	out := make([]model.ColValueData, 0, len(tuple.Columns))
 	for i, tc := range tuple.Columns {
 		var colName, pgType string
+		var pgOID uint32
 		var isGen bool
 		if rel != nil {
 			rc := rel.Columns[i]
 			colName = rc.Name
+			pgOID = rc.DataType
 			if meta != nil {
 				if cm, ok := meta.ColByName(rc.Name); ok {
 					isGen = cm.IsGenerated
 					pgType = cm.PGType
+					if pgOID == 0 {
+						pgOID = cm.PGOID
+					}
 				}
 			}
 		} else if meta != nil && i < len(meta.Cols) {
 			colName = meta.Cols[i].Name
 			isGen = meta.Cols[i].IsGenerated
 			pgType = meta.Cols[i].PGType
+			pgOID = meta.Cols[i].PGOID
 		}
 		if isGen {
 			continue
@@ -66,8 +72,8 @@ func DecodeTupleCols(rel *pglogrepl.RelationMessage, meta *model.TableMeta, tupl
 			cv.Data = append([]byte(nil), tc.Data...)
 		case 't':
 			cv.Kind = model.ColValue
-			if strings.EqualFold(pgType, "bytea") {
-				raw, err := decodePGByteaText(tc.Data)
+			if strings.EqualFold(pgType, "bytea") || pgOID == 17 {
+				raw, err := DecodePGByteaText(tc.Data)
 				if err != nil {
 					return nil, fmt.Errorf("decode bytea column %s: %w", colName, err)
 				}
@@ -84,7 +90,8 @@ func DecodeTupleCols(rel *pglogrepl.RelationMessage, meta *model.TableMeta, tupl
 	return out, nil
 }
 
-func decodePGByteaText(src []byte) ([]byte, error) {
+// DecodePGByteaText converts PostgreSQL hex bytea text (\x...) into raw bytes.
+func DecodePGByteaText(src []byte) ([]byte, error) {
 	if len(src) >= 2 && src[0] == '\\' && (src[1] == 'x' || src[1] == 'X') {
 		return hex.DecodeString(string(src[2:]))
 	}

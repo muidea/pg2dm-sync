@@ -78,6 +78,8 @@ type DualRateLimiter struct {
 	maxRowsPerS  float64
 	manualPaused atomic.Bool
 	scheduler    *WindowScheduler
+	initialized  bool
+	lastInWindow bool
 	byteLim      *rate.Limiter
 	rowLim       *rate.Limiter
 }
@@ -90,7 +92,10 @@ func NewDualRateLimiter(cfg config.BackfillConfig, scheduler *WindowScheduler) *
 		maxRowsPerS: cfg.MaxRowsPerSec,
 		scheduler:   scheduler,
 	}
-	d.rebuildLimitersLocked(true)
+	inWin := scheduler == nil || scheduler.InFullWindow(time.Now())
+	d.initialized = true
+	d.lastInWindow = inWin
+	d.rebuildLimitersLocked(inWin)
 	return d
 }
 
@@ -138,6 +143,8 @@ func (d *DualRateLimiter) Update(maxMBPerSec, maxRowsPerSec *float64, paused *bo
 		d.manualPaused.Store(*paused)
 	}
 	inWin := d.scheduler == nil || d.scheduler.InFullWindow(time.Now())
+	d.initialized = true
+	d.lastInWindow = inWin
 	d.rebuildLimitersLocked(inWin)
 }
 
@@ -165,7 +172,11 @@ func (d *DualRateLimiter) WaitChunk(ctx context.Context, rows int, chunkBytes in
 
 		inWin := d.scheduler == nil || d.scheduler.InFullWindow(time.Now())
 		d.mu.Lock()
-		d.rebuildLimitersLocked(inWin)
+		if !d.initialized || d.lastInWindow != inWin {
+			d.rebuildLimitersLocked(inWin)
+			d.initialized = true
+			d.lastInWindow = inWin
+		}
 		bLim := d.byteLim
 		rLim := d.rowLim
 		d.mu.Unlock()
@@ -179,26 +190,36 @@ func (d *DualRateLimiter) WaitChunk(ctx context.Context, rows int, chunkBytes in
 				continue
 			}
 		}
-		if rows > 0 && rLim != nil {
-			waitN := rows
-			if waitN > rLim.Burst() {
-				waitN = rLim.Burst()
-			}
-			if err := rLim.WaitN(ctx, waitN); err != nil {
-				return err
-			}
+		if err := consumeTokens(ctx, rLim, rows); err != nil {
+			return err
 		}
-		if chunkBytes > 0 {
-			waitB := chunkBytes
-			if waitB > bLim.Burst() {
-				waitB = bLim.Burst()
-			}
-			if err := bLim.WaitN(ctx, waitB); err != nil {
-				return err
-			}
+		if err := consumeTokens(ctx, bLim, chunkBytes); err != nil {
+			return err
 		}
 		return nil
 	}
+}
+
+func consumeTokens(ctx context.Context, lim *rate.Limiter, total int) error {
+	if lim == nil || total <= 0 {
+		return nil
+	}
+	burst := lim.Burst()
+	if burst <= 0 {
+		burst = 1
+	}
+	rem := total
+	for rem > 0 {
+		n := rem
+		if n > burst {
+			n = burst
+		}
+		if err := lim.WaitN(ctx, n); err != nil {
+			return err
+		}
+		rem -= n
+	}
+	return nil
 }
 
 // LoadGuard computes adaptive sleep backoff from source PG active connections and slot lag (§3.2).
@@ -212,6 +233,14 @@ type LoadGuard struct {
 // NewLoadGuard constructs a source health backoff calculator.
 func NewLoadGuard(cfg config.LoadGuardConfig) *LoadGuard {
 	return &LoadGuard{cfg: cfg}
+}
+
+// SampleInterval returns the configured sampling period (default 5s).
+func (g *LoadGuard) SampleInterval() time.Duration {
+	if g == nil || g.cfg.SampleInterval.Duration <= 0 {
+		return 5 * time.Second
+	}
+	return g.cfg.SampleInterval.Duration
 }
 
 // Evaluate computes the required sleep backoff and whether backfill is throttled.

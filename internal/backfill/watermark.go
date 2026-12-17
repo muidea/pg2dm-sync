@@ -2,12 +2,13 @@ package backfill
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
+	"time"
 
 	"github.com/muidea/pg2dm-sync/internal/ddl"
 	"github.com/muidea/pg2dm-sync/internal/model"
@@ -139,6 +140,12 @@ type IndexApplier interface {
 	EnsureIndexOnline(ctx context.Context, meta *model.TableMeta, idx model.IndexMeta) error
 }
 
+// GhostRowCleaner deletes extra ghost rows on target DM8 within a resynced keyset chunk (§5.3).
+// When upperInclusive is empty, it cleans rows strictly greater than lowerExclusive (tail cleanup).
+type GhostRowCleaner interface {
+	CleanGhostRows(ctx context.Context, meta *model.TableMeta, keyCols []string, lowerExclusive, upperInclusive []model.TypedPKValue, sourcePKs [][]model.TypedPKValue) (int, error)
+}
+
 // BarrierTracker coordinates waiting for DM Applier to commit a specific chunk barrier before advancing.
 type BarrierTracker struct {
 	mu      sync.Mutex
@@ -177,19 +184,21 @@ func (b *BarrierTracker) Notify(chunkID uint64, err error) {
 
 // WatermarkRunner executes Mode B Keyset watermark backfill for a single table.
 type WatermarkRunner struct {
-	dbName        string
-	signalTable   string
-	chunkSize     int
-	deferIndexes  bool
-	identCase     string
-	store         *store.PebbleStore
-	source        WatermarkSource
-	indexApplier  IndexApplier
-	limiter       *DualRateLimiter
-	loadGuard     *LoadGuard
-	barriers      *BarrierTracker
-	nextChunkSeq  atomic.Uint64
-	onThrottled   func(throttled bool)
+	dbName       string
+	signalTable  string
+	chunkSize    int
+	deferIndexes bool
+	identCase    string
+	store        *store.PebbleStore
+	source       WatermarkSource
+	indexApplier IndexApplier
+	limiter      *DualRateLimiter
+	loadGuard    *LoadGuard
+	barriers     *BarrierTracker
+	onThrottled  func(throttled bool)
+	isPaused     func() bool
+	ghostCleaner GhostRowCleaner
+	onProgress   func(table string, ratio float64, rowsPerSec float64, slotLagBytes int64)
 }
 
 // NewWatermarkRunner constructs a table backfill runner.
@@ -222,8 +231,24 @@ func NewWatermarkRunner(
 	}
 }
 
+// SetPausedCheck registers a worker pause predicate checked between backfill chunks.
+func (r *WatermarkRunner) SetPausedCheck(fn func() bool) { r.isPaused = fn }
+
+// SetGhostCleaner registers an optional ghost-row cleaner used during table resync (§5.3).
+func (r *WatermarkRunner) SetGhostCleaner(c GhostRowCleaner) { r.ghostCleaner = c }
+
+// SetProgressHook registers a callback emitting backfill ratio, throughput, and PG slot lag metrics.
+func (r *WatermarkRunner) SetProgressHook(fn func(table string, ratio float64, rowsPerSec float64, slotLagBytes int64)) {
+	r.onProgress = fn
+}
+
 // RunTable resumes or executes full Keyset watermark backfill and builds deferred ONLINE indexes.
 func (r *WatermarkRunner) RunTable(ctx context.Context, meta *model.TableMeta, estRows, autoWatermarkRows int64) error {
+	return r.RunTableWithOptions(ctx, meta, estRows, autoWatermarkRows, false)
+}
+
+// RunTableWithOptions runs Keyset watermark backfill with optional ghost-row cleanup for table resync.
+func (r *WatermarkRunner) RunTableWithOptions(ctx context.Context, meta *model.TableMeta, estRows, autoWatermarkRows int64, cleanGhosts bool) error {
 	keyCols, err := SelectBackfillKeys(meta, estRows, autoWatermarkRows)
 	if err != nil {
 		return err
@@ -247,27 +272,43 @@ func (r *WatermarkRunner) RunTable(ctx context.Context, meta *model.TableMeta, e
 	}
 
 	signalSQL := SignalUpsertSQL(r.signalTable)
+	var lastSampleAt time.Time
+	var lastActiveConns int
+	var lastLagMB int64
+
 	for !st.Done {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if r.isPaused != nil && r.isPaused() {
+			if err := sleepWithCtx(ctx, 500*time.Millisecond); err != nil {
+				return err
+			}
+			continue
+		}
 		if r.loadGuard != nil {
-			active, lagMB, err := r.source.SampleLoad(ctx)
-			if err == nil {
-				sleepDur, throttled := r.loadGuard.Evaluate(active, lagMB)
-				if r.onThrottled != nil {
-					r.onThrottled(throttled)
+			sampleInt := r.loadGuard.SampleInterval()
+			if lastSampleAt.IsZero() || time.Since(lastSampleAt) >= sampleInt {
+				if active, lagMB, sErr := r.source.SampleLoad(ctx); sErr == nil {
+					lastActiveConns = active
+					lastLagMB = lagMB
+					lastSampleAt = time.Now()
 				}
-				if sleepDur > 0 {
-					if err := sleepWithCtx(ctx, sleepDur); err != nil {
-						return err
-					}
+			}
+			sleepDur, throttled := r.loadGuard.Evaluate(lastActiveConns, lastLagMB)
+			if r.onThrottled != nil {
+				r.onThrottled(throttled)
+			}
+			if sleepDur > 0 {
+				if err := sleepWithCtx(ctx, sleepDur); err != nil {
+					return err
 				}
 			}
 		}
 
+		// Gate on manual pause and active time window before opening a WAL window.
 		if r.limiter != nil {
-			if err := r.limiter.WaitChunk(ctx, r.chunkSize, r.chunkSize*256); err != nil {
+			if err := r.limiter.WaitChunk(ctx, 0, 0); err != nil {
 				return err
 			}
 		}
@@ -276,8 +317,13 @@ func (r *WatermarkRunner) RunTable(ctx context.Context, meta *model.TableMeta, e
 		if err != nil {
 			return err
 		}
-		chunkID := r.nextChunkSeq.Add(1)
+		chunkID, err := r.store.NextChunkID(r.dbName)
+		if err != nil {
+			return err
+		}
 		waitCh := r.barriers.Register(chunkID)
+		prevLastPK := append([]model.TypedPKValue(nil), st.LastPK...)
+		chunkStart := time.Now()
 
 		openPayload, _ := json.Marshal(map[string]any{"type": "OPEN_WINDOW", "table": fqTable, "chunk_id": chunkID})
 		if err := r.source.ExecSignal(ctx, signalSQL, fqTable, "OPEN_WINDOW", string(openPayload)); err != nil {
@@ -285,18 +331,16 @@ func (r *WatermarkRunner) RunTable(ctx context.Context, meta *model.TableMeta, e
 			return fmt.Errorf("write OPEN_WINDOW for %s: %w", fqTable, err)
 		}
 
-		rows, maxPK, _, readErr := r.source.ReadChunk(ctx, meta, keyCols, query, args)
+		rows, maxPK, approxBytes, readErr := r.source.ReadChunk(ctx, meta, keyCols, query, args)
 		if readErr != nil {
-			abortPayload, _ := json.Marshal(map[string]any{"type": "ABORT_WINDOW", "table": fqTable, "chunk_id": chunkID})
-			_ = r.source.ExecSignal(context.Background(), signalSQL, fqTable, "ABORT_WINDOW", string(abortPayload))
+			r.sendAbortSignal(fqTable, chunkID, signalSQL)
 			r.barriers.Notify(chunkID, readErr)
 			return readErr
 		}
 
 		if len(rows) > 0 {
 			if err := r.store.WriteBackfillChunk(r.dbName, fqTable, chunkID, rows); err != nil {
-				abortPayload, _ := json.Marshal(map[string]any{"type": "ABORT_WINDOW", "table": fqTable, "chunk_id": chunkID})
-				_ = r.source.ExecSignal(context.Background(), signalSQL, fqTable, "ABORT_WINDOW", string(abortPayload))
+				r.sendAbortSignal(fqTable, chunkID, signalSQL)
 				r.barriers.Notify(chunkID, err)
 				return err
 			}
@@ -309,6 +353,7 @@ func (r *WatermarkRunner) RunTable(ctx context.Context, meta *model.TableMeta, e
 			"chunk_max_pk": maxPK,
 		})
 		if err := r.source.ExecSignal(ctx, signalSQL, fqTable, "CLOSE_WINDOW", string(closePayload)); err != nil {
+			r.sendAbortSignal(fqTable, chunkID, signalSQL)
 			_ = r.store.DeleteBackfillChunk(r.dbName, fqTable, chunkID)
 			r.barriers.Notify(chunkID, err)
 			return err
@@ -317,10 +362,12 @@ func (r *WatermarkRunner) RunTable(ctx context.Context, meta *model.TableMeta, e
 		// Wait until DM Applier commits the barrier + chunk atomically to DM8 (§3.2).
 		select {
 		case <-ctx.Done():
+			r.sendAbortSignal(fqTable, chunkID, signalSQL)
+			r.barriers.Notify(chunkID, ctx.Err())
 			return ctx.Err()
 		case waitErr := <-waitCh:
 			if waitErr != nil {
-				// Window was aborted (e.g., TRUNCATE/timeout); clean staged chunk and re-read latest state.
+				// Window was aborted (e.g., TRUNCATE/timeout/DLQ); clean staged chunk and re-read latest state.
 				_ = r.store.DeleteBackfillChunk(r.dbName, fqTable, chunkID)
 				latest, _ := r.store.GetBackfillState(r.dbName, fqTable)
 				if latest != nil {
@@ -330,16 +377,72 @@ func (r *WatermarkRunner) RunTable(ctx context.Context, meta *model.TableMeta, e
 			}
 		}
 
-		st.DoneChunks++
-		st.DoneRows += int64(len(rows))
-		if len(maxPK) > 0 {
-			st.LastPK = maxPK
+		// Re-read authoritative state saved atomically by Applier during AckQueueRange.
+		latest, err := r.store.GetBackfillState(r.dbName, fqTable)
+		if err != nil {
+			return err
 		}
+		if latest != nil {
+			// Detect concurrent TRUNCATE reset while this chunk was in flight (cursor cleared to nil).
+			if len(rows) > 0 && len(latest.LastPK) == 0 && latest.DoneChunks == 0 {
+				st = latest
+				continue
+			}
+			st = latest
+		}
+
+		if cleanGhosts && r.ghostCleaner != nil {
+			if len(rows) > 0 {
+				sourcePKs := extractRowPKs(meta, keyCols, rows)
+				if _, err := r.ghostCleaner.CleanGhostRows(ctx, meta, keyCols, prevLastPK, maxPK, sourcePKs); err != nil {
+					return fmt.Errorf("clean ghost rows in range on %s: %w", fqTable, err)
+				}
+			}
+			if len(rows) < r.chunkSize {
+				tailLower := maxPK
+				if len(rows) == 0 {
+					tailLower = prevLastPK
+				}
+				if _, err := r.ghostCleaner.CleanGhostRows(ctx, meta, keyCols, tailLower, nil, nil); err != nil {
+					return fmt.Errorf("clean trailing ghost rows on %s: %w", fqTable, err)
+				}
+			}
+		}
+
 		if len(rows) < r.chunkSize {
 			st.Done = true
+			if err := r.store.UpdateBackfillState(r.dbName, fqTable, func(s *model.BackfillTableState) {
+				s.Done = true
+			}); err != nil {
+				return err
+			}
 		}
-		if err := r.store.SaveBackfillState(r.dbName, st); err != nil {
-			return err
+
+		if r.onProgress != nil {
+			elapsed := time.Since(chunkStart).Seconds()
+			if elapsed < 0.001 {
+				elapsed = 0.001
+			}
+			rps := float64(len(rows)) / elapsed
+			ratio := 0.0
+			if st.Done {
+				ratio = 1.0
+			} else if st.EstTotalRows > 0 {
+				ratio = float64(st.DoneRows) / float64(st.EstTotalRows)
+				if ratio > 0.99 {
+					ratio = 0.99
+				}
+			}
+			r.onProgress(fqTable, ratio, rps, lastLagMB<<20)
+		}
+
+		if r.limiter != nil {
+			if approxBytes <= 0 && len(rows) > 0 {
+				approxBytes = len(rows) * 128
+			}
+			if err := r.limiter.WaitChunk(ctx, len(rows), approxBytes); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -349,6 +452,11 @@ func (r *WatermarkRunner) RunTable(ctx context.Context, meta *model.TableMeta, e
 			if !idx.Compatible {
 				continue
 			}
+			for r.isPaused != nil && r.isPaused() {
+				if err := sleepWithCtx(ctx, 500*time.Millisecond); err != nil {
+					return err
+				}
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -357,11 +465,54 @@ func (r *WatermarkRunner) RunTable(ctx context.Context, meta *model.TableMeta, e
 			}
 		}
 		st.IndexesBuilt = true
-		if err := r.store.SaveBackfillState(r.dbName, st); err != nil {
+		if err := r.store.UpdateBackfillState(r.dbName, fqTable, func(s *model.BackfillTableState) {
+			s.IndexesBuilt = true
+		}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (r *WatermarkRunner) sendAbortSignal(fqTable string, chunkID uint64, signalSQL string) {
+	abortCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	abortPayload, _ := json.Marshal(map[string]any{"type": "ABORT_WINDOW", "table": fqTable, "chunk_id": chunkID})
+	_ = r.source.ExecSignal(abortCtx, signalSQL, fqTable, "ABORT_WINDOW", string(abortPayload))
+}
+
+func extractRowPKs(meta *model.TableMeta, keyCols []string, rows []*model.QueueEvent) [][]model.TypedPKValue {
+	pks := make([][]model.TypedPKValue, 0, len(rows))
+	for _, ev := range rows {
+		colMap := make(map[string]model.ColValueData, len(ev.NewCols))
+		for _, c := range ev.NewCols {
+			colMap[c.Name] = c
+		}
+		pk := make([]model.TypedPKValue, 0, len(keyCols))
+		valid := true
+		for _, k := range keyCols {
+			cv, ok := colMap[k]
+			if !ok || cv.Kind != model.ColValue {
+				valid = false
+				break
+			}
+			cm, _ := meta.ColByName(k)
+			txtVal := string(cv.Data)
+			if cv.Binary {
+				txtVal = `\x` + hex.EncodeToString(cv.Data)
+			}
+			pk = append(pk, model.TypedPKValue{
+				Col:     k,
+				PGOID:   cm.PGOID,
+				PGType:  cm.PGType,
+				TextVal: txtVal,
+			})
+		}
+		if valid && len(pk) == len(keyCols) {
+			pks = append(pks, pk)
+		}
+	}
+	return pks
 }
 
 // Unused import check guard when ddl package is used for index SQL formatting.
